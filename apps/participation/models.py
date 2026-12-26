@@ -13,12 +13,30 @@ from apps.seasons.models import Season, Stage
 from apps.venues.models import Venue
 
 
+OFFLINE_SCAN_TOKEN_BYTES = 12
+OFFLINE_SCAN_USER_ID_RESERVE = 6
+
+
 def offline_scan_upload_path(instance, filename):
     season = instance.stage.season.slug
     stage = instance.stage.slug
     user_id = instance.registration.user_id
     ext = Path(filename).suffix.lower()
-    return f"scans/{season}/{stage}/user-{user_id}/{secrets.token_urlsafe(12)}/scan{ext}"
+    return f"scans/{season}/{stage}/user-{user_id}/{secrets.token_urlsafe(OFFLINE_SCAN_TOKEN_BYTES)}/scan{ext}"
+
+
+def get_offline_scan_path_limits() -> tuple[int, int]:
+    """Вернуть (лимит max_length поля work_scan, фиксированная часть пути)."""
+    max_length = VenueBooking._meta.get_field("work_scan").max_length
+    overhead = predict_offline_scan_path_length("", "")
+    return max_length, overhead
+
+
+def predict_offline_scan_path_length(season_slug: str, stage_slug: str) -> int:
+    """Расчётная длина пути скана очной работы с запасом под user_id."""
+    token_len = len(secrets.token_urlsafe(OFFLINE_SCAN_TOKEN_BYTES))
+    sample_id = "0" * OFFLINE_SCAN_USER_ID_RESERVE
+    return len(f"scans/{season_slug}/{stage_slug}/user-{sample_id}/{'x' * token_len}/scan.pdf")
 
 
 def validate_pdf_scan(file):
