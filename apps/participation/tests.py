@@ -694,3 +694,40 @@ class VenueBookingAdminTest(TestCase):
         self.assertEqual(len(data["venues"]), 1)
         self.assertEqual(data["venues"][0]["id"], self.venue.pk)
 
+
+class OfflineScanSecurityTest(TestCase):
+    def test_upload_path_contains_random_segment(self):
+        from apps.participation.models import offline_scan_upload_path
+
+        now = timezone.now()
+        season = Season.objects.create(year=2094, slug="ao94", title="S", is_active=True, is_published=True)
+        stage = Stage.objects.create(
+            season=season, kind=Stage.Kind.OFFLINE, slug="ochny", title="Очный",
+            starts_at=now, ends_at=now + timedelta(days=1), is_published=True,
+        )
+        venue = Venue.objects.create(
+            title="Школа", region="R", city="C", address="A",
+            latitude=55.0, longitude=37.0, status=Venue.Status.APPROVED,
+        )
+        user = User.objects.create_user("scansec@b.ru", "pass12345")
+        reg = Registration.objects.create(user=user, season=season)
+        booking = VenueBooking.objects.create(registration=reg, stage=stage, venue=venue)
+
+        p1 = offline_scan_upload_path(booking, "work.PDF")
+        p2 = offline_scan_upload_path(booking, "work.PDF")
+        self.assertTrue(p1.startswith(f"scans/ao94/ochny/user-{user.pk}/"))
+        self.assertTrue(p1.endswith("/scan.pdf"))
+        self.assertNotEqual(p1, p2)
+
+    def test_nginx_blocks_private_media_prefixes(self):
+        from pathlib import Path
+        import re
+
+        from django.conf import settings
+
+        conf = (Path(settings.BASE_DIR) / "deploy" / "nginx" / "locations.conf").read_text(encoding="utf-8")
+        for prefix in ("/media/solutions/", "/media/consents/", "/media/scans/"):
+            with self.subTest(prefix=prefix):
+                pattern = rf"location\s+{re.escape(prefix)}\s*\{{\s*return\s+404;\s*\}}"
+                self.assertRegex(conf, pattern)
+

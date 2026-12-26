@@ -1,4 +1,5 @@
 import os
+import secrets
 from pathlib import Path
 
 from django.conf import settings
@@ -17,7 +18,7 @@ def offline_scan_upload_path(instance, filename):
     stage = instance.stage.slug
     user_id = instance.registration.user_id
     ext = Path(filename).suffix.lower()
-    return f"scans/{season}/{stage}/user-{user_id}/scan{ext}"
+    return f"scans/{season}/{stage}/user-{user_id}/{secrets.token_urlsafe(12)}/scan{ext}"
 
 
 def validate_pdf_scan(file):
