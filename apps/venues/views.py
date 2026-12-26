@@ -26,7 +26,7 @@ from apps.contest.scoring import (
     total as total_points,
 )
 from apps.core.files import protected_file_response
-from apps.participation.models import Registration, VenueBooking, VenueBookingError
+from apps.participation.models import Registration, VenueBooking, delete_offline_scan_file, VenueBookingError
 from apps.seasons.models import Season, Stage
 
 from .export import generate_offline_grading_excel, generate_venue_participants_excel
@@ -700,7 +700,7 @@ def upload_offline_work_scan(request, pk=None):
         return redirect(f"{reverse('venues:map')}?tab=scans")
 
     if booking.work_scan:
-        booking.work_scan.delete(save=False)
+        delete_offline_scan_file(booking.work_scan)
     booking.work_scan = scan_file
 
     if request.POST.get("variant") in ("1", "2"):
@@ -726,7 +726,7 @@ def delete_offline_work_scan(request, pk):
 
     booking = get_object_or_404(VenueBooking, pk=pk)
     if booking.work_scan:
-        booking.work_scan.delete(save=False)
+        delete_offline_scan_file(booking.work_scan)
         booking.work_scan = ""
         booking.save(update_fields=["work_scan"])
         messages.success(request, "Скан работы удалён.")
@@ -770,7 +770,7 @@ def delete_venue_booking(request, pk):
     venue_title = booking.venue.short_title or booking.venue.title
 
     if booking.work_scan:
-        booking.work_scan.delete(save=False)
+        delete_offline_scan_file(booking.work_scan)
 
     def _do_delete():
         Score.objects.filter(

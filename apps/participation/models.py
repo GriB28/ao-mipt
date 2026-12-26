@@ -1,8 +1,9 @@
 import os
+import secrets
 from pathlib import Path
 
 from django.conf import settings
-from django.core.exceptions import ValidationError
+from django.core.exceptions import SuspiciousOperation, ValidationError
 from django.db import models, transaction
 from django.urls import reverse
 
@@ -12,12 +13,77 @@ from apps.seasons.models import Season, Stage
 from apps.venues.models import Venue
 
 
+OFFLINE_SCAN_TOKEN_BYTES = 12
+OFFLINE_SCAN_USER_ID_RESERVE = 6
+
+
 def offline_scan_upload_path(instance, filename):
     season = instance.stage.season.slug
     stage = instance.stage.slug
     user_id = instance.registration.user_id
     ext = Path(filename).suffix.lower()
-    return f"scans/{season}/{stage}/user-{user_id}/scan{ext}"
+    return f"scans/{season}/{stage}/user-{user_id}/{secrets.token_urlsafe(OFFLINE_SCAN_TOKEN_BYTES)}/scan{ext}"
+
+
+def get_offline_scan_path_limits() -> tuple[int, int]:
+    """Вернуть (лимит max_length поля work_scan, фиксированная часть пути)."""
+    max_length = VenueBooking._meta.get_field("work_scan").max_length
+    overhead = predict_offline_scan_path_length("", "")
+    return max_length, overhead
+
+
+def predict_offline_scan_path_length(season_slug: str, stage_slug: str) -> int:
+    """Расчётная длина пути скана очной работы с запасом под user_id."""
+    token_len = len(secrets.token_urlsafe(OFFLINE_SCAN_TOKEN_BYTES))
+    sample_id = "0" * OFFLINE_SCAN_USER_ID_RESERVE
+    return len(f"scans/{season_slug}/{stage_slug}/user-{sample_id}/{'x' * token_len}/scan.pdf")
+
+
+def _remove_empty_scan_token_dir(storage, relative_name: str) -> None:
+    """Удалить пустую папку <token>/ после удаления скана очной работы.
+
+    Работает строго по одному уровню (rmdir, без рекурсии), только внутри
+    MEDIA_ROOT/scans/, только для нового формата пути
+    scans/<season>/<stage>/user-<id>/<token>/<file> и никогда не трогает
+    симлинки, старые пути без токена или непустые каталоги.
+    """
+    try:
+        file_path = Path(storage.path(relative_name))
+        scans_root = (Path(storage.location) / "scans").resolve()
+    except (NotImplementedError, AttributeError, ValueError, OSError, SuspiciousOperation):
+        return
+
+    token_dir = file_path.parent
+    if token_dir.is_symlink():
+        return
+
+    try:
+        resolved_dir = token_dir.resolve()
+        rel_parts = resolved_dir.relative_to(scans_root).parts
+    except (ValueError, OSError):
+        return
+
+    # Ожидаем ровно: (<season>, <stage>, user-<digits>, <token>).
+    if len(rel_parts) != 4:
+        return
+    user_part = rel_parts[2]
+    if not (user_part.startswith("user-") and user_part[5:].isdigit()):
+        return
+
+    try:
+        resolved_dir.rmdir()
+    except OSError:
+        pass
+
+
+def delete_offline_scan_file(fieldfile) -> None:
+    """Удалить файл скана с диска (без save() модели) и его пустую папку токена."""
+    if not fieldfile or not fieldfile.name:
+        return
+    storage = fieldfile.storage
+    name = fieldfile.name
+    fieldfile.delete(save=False)
+    _remove_empty_scan_token_dir(storage, name)
 
 
 def validate_pdf_scan(file):

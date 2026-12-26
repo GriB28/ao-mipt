@@ -694,3 +694,193 @@ class VenueBookingAdminTest(TestCase):
         self.assertEqual(len(data["venues"]), 1)
         self.assertEqual(data["venues"][0]["id"], self.venue.pk)
 
+
+class OfflineScanSecurityTest(TestCase):
+    def test_upload_path_contains_random_segment(self):
+        from apps.participation.models import offline_scan_upload_path
+
+        now = timezone.now()
+        season = Season.objects.create(year=2094, slug="ao94", title="S", is_active=True, is_published=True)
+        stage = Stage.objects.create(
+            season=season, kind=Stage.Kind.OFFLINE, slug="ochny", title="Очный",
+            starts_at=now, ends_at=now + timedelta(days=1), is_published=True,
+        )
+        venue = Venue.objects.create(
+            title="Школа", region="R", city="C", address="A",
+            latitude=55.0, longitude=37.0, status=Venue.Status.APPROVED,
+        )
+        user = User.objects.create_user("scansec@b.ru", "pass12345")
+        reg = Registration.objects.create(user=user, season=season)
+        booking = VenueBooking.objects.create(registration=reg, stage=stage, venue=venue)
+
+        p1 = offline_scan_upload_path(booking, "work.PDF")
+        p2 = offline_scan_upload_path(booking, "work.PDF")
+        self.assertTrue(p1.startswith(f"scans/ao94/ochny/user-{user.pk}/"))
+        self.assertTrue(p1.endswith("/scan.pdf"))
+        self.assertNotEqual(p1, p2)
+
+    def test_nginx_blocks_private_media_prefixes(self):
+        from pathlib import Path
+        import re
+
+        from django.conf import settings
+
+        conf = (Path(settings.BASE_DIR) / "deploy" / "nginx" / "locations.conf").read_text(encoding="utf-8")
+        for prefix in ("/media/solutions/", "/media/consents/", "/media/scans/"):
+            with self.subTest(prefix=prefix):
+                pattern = rf"location\s+{re.escape(prefix)}\s*\{{\s*return\s+404;\s*\}}"
+                self.assertRegex(conf, pattern)
+
+
+class OfflineScanCleanupTest(TestCase):
+    def setUp(self):
+        import tempfile
+
+        from django.test import override_settings
+
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        override = override_settings(MEDIA_ROOT=self._tmp.name)
+        override.enable()
+        self.addCleanup(override.disable)
+
+        now = timezone.now()
+        self.season = Season.objects.create(year=2090, slug="ao90", title="AO90", is_active=True, is_published=True)
+        self.stage = Stage.objects.create(
+            season=self.season, kind=Stage.Kind.OFFLINE, slug="ochny", title="Очный",
+            starts_at=now - timedelta(days=1), ends_at=now + timedelta(days=1), is_published=True,
+        )
+        self.venue = Venue.objects.create(
+            title="Школа", region="R", city="C", address="A",
+            latitude=55.0, longitude=37.0, status=Venue.Status.APPROVED,
+        )
+        self.venue.seasons.add(self.season)
+        self.organizer = User.objects.create_user("orgclean@b.ru", "pass12345", role=User.Role.ORGANIZER)
+        self.kid = User.objects.create_user("kidclean@b.ru", "pass12345")
+        self.reg = Registration.objects.create(user=self.kid, season=self.season)
+        self.booking = VenueBooking.objects.create(registration=self.reg, stage=self.stage, venue=self.venue)
+
+    def _pdf(self, name="work.pdf", body=b"%PDF-1.4 test"):
+        from django.core.files.uploadedfile import SimpleUploadedFile
+
+        return SimpleUploadedFile(name, body, content_type="application/pdf")
+
+    def test_delete_scan_removes_empty_token_dir_but_keeps_user_dir(self):
+        from pathlib import Path
+
+        self.booking.work_scan = self._pdf()
+        self.booking.save()
+        file_path = Path(self.booking.work_scan.path)
+        token_dir = file_path.parent
+        user_dir = token_dir.parent
+        self.assertTrue(file_path.exists())
+
+        self.client.force_login(self.organizer)
+        resp = self.client.post(reverse("venues:delete_work_scan", args=[self.booking.pk]))
+        self.assertEqual(resp.status_code, 302)
+        self.assertFalse(file_path.exists())
+        self.assertFalse(token_dir.exists())
+        self.assertTrue(user_dir.exists())
+
+    def test_overwrite_scan_removes_old_empty_token_dir(self):
+        from pathlib import Path
+
+        self.booking.work_scan = self._pdf("old.pdf")
+        self.booking.save()
+        old_file = Path(self.booking.work_scan.path)
+        old_token_dir = old_file.parent
+
+        self.client.force_login(self.organizer)
+        resp = self.client.post(
+            reverse("venues:upload_work_scan"),
+            {"booking_id": self.booking.pk, "work_scan": self._pdf("new.pdf", b"%PDF-1.4 new")},
+        )
+        self.assertEqual(resp.status_code, 302)
+        self.booking.refresh_from_db()
+        new_file = Path(self.booking.work_scan.path)
+        self.assertFalse(old_file.exists())
+        self.assertFalse(old_token_dir.exists())
+        self.assertTrue(new_file.exists())
+        self.assertNotEqual(new_file.parent, old_token_dir)
+
+    def test_non_empty_token_dir_is_not_removed(self):
+        from pathlib import Path
+
+        from apps.participation.models import delete_offline_scan_file
+
+        self.booking.work_scan = self._pdf()
+        self.booking.save()
+        file_path = Path(self.booking.work_scan.path)
+        token_dir = file_path.parent
+        extra_file = token_dir / "keep_me.txt"
+        extra_file.write_text("do not delete", encoding="utf-8")
+
+        delete_offline_scan_file(self.booking.work_scan)
+        self.assertFalse(file_path.exists())
+        self.assertTrue(token_dir.exists())
+        self.assertTrue(extra_file.exists())
+
+    def test_legacy_path_without_token_does_not_remove_user_dir(self):
+        from pathlib import Path
+
+        from apps.participation.models import _remove_empty_scan_token_dir
+
+        legacy_dir = Path(self._tmp.name) / "scans" / "ao90" / "ochny" / f"user-{self.kid.pk}"
+        legacy_dir.mkdir(parents=True, exist_ok=True)
+        _remove_empty_scan_token_dir(self.booking.work_scan.storage, f"scans/ao90/ochny/user-{self.kid.pk}/scan.pdf")
+        self.assertTrue(legacy_dir.exists())
+
+    def test_symlink_token_dir_is_not_removed(self):
+        from pathlib import Path
+
+        from apps.participation.models import _remove_empty_scan_token_dir
+
+        target_dir = Path(self._tmp.name) / "outside_target"
+        target_dir.mkdir(parents=True, exist_ok=True)
+        user_dir = Path(self._tmp.name) / "scans" / "ao90" / "ochny" / f"user-{self.kid.pk}"
+        user_dir.mkdir(parents=True, exist_ok=True)
+        link_dir = user_dir / "toklink"
+        link_dir.symlink_to(target_dir, target_is_directory=True)
+
+        _remove_empty_scan_token_dir(
+            self.booking.work_scan.storage,
+            f"scans/ao90/ochny/user-{self.kid.pk}/toklink/scan.pdf",
+        )
+        self.assertTrue(link_dir.is_symlink())
+        self.assertTrue(target_dir.exists())
+
+    def test_path_outside_scans_root_is_never_removed(self):
+        from pathlib import Path
+
+        from apps.participation.models import _remove_empty_scan_token_dir
+
+        other_dir = Path(self._tmp.name) / "other" / "ao90" / "ochny" / f"user-{self.kid.pk}" / "tok123"
+        other_dir.mkdir(parents=True, exist_ok=True)
+        _remove_empty_scan_token_dir(
+            self.booking.work_scan.storage,
+            f"other/ao90/ochny/user-{self.kid.pk}/tok123/scan.pdf",
+        )
+        self.assertTrue(other_dir.exists())
+
+        _remove_empty_scan_token_dir(
+            self.booking.work_scan.storage,
+            "../other/ao90/ochny/user-1/tok123/scan.pdf",
+        )
+        self.assertTrue(other_dir.exists())
+
+    def test_delete_booking_removes_scan_and_empty_token_dir(self):
+        from pathlib import Path
+
+        self.booking.work_scan = self._pdf()
+        self.booking.save()
+        file_path = Path(self.booking.work_scan.path)
+        token_dir = file_path.parent
+        user_dir = token_dir.parent
+
+        self.client.force_login(self.organizer)
+        resp = self.client.post(reverse("venues:delete_booking", args=[self.booking.pk]))
+        self.assertEqual(resp.status_code, 302)
+        self.assertFalse(file_path.exists())
+        self.assertFalse(token_dir.exists())
+        self.assertTrue(user_dir.exists())
+
