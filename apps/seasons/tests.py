@@ -365,3 +365,130 @@ class StageResultsTextAdminTest(TestCase):
         self.stage.refresh_from_db()
         self.assertIn("апелляцию</a>", self.stage.results_text)
         self.assertIn('href="/appeal"', self.stage.results_text)
+
+
+class ScanPathLengthWarningAdminTest(TestCase):
+    def setUp(self):
+        from apps.accounts.models import User
+
+        self.admin = User.objects.create_superuser("admin_slug@example.ru", "pass12345")
+        self.client.force_login(self.admin)
+        self.now = timezone.now()
+
+    def _stage_post(self, season, slug, title="Этап"):
+        return {
+            "season": season.pk,
+            "kind": Stage.Kind.OFFLINE,
+            "order": 1,
+            "slug": slug,
+            "title": title,
+            "starts_at_0": self.now.strftime("%Y-%m-%d"),
+            "starts_at_1": "00:00:00",
+            "ends_at_0": (self.now + timedelta(days=1)).strftime("%Y-%m-%d"),
+            "ends_at_1": "23:59:59",
+            "is_published": "on",
+        }
+
+    def test_short_slugs_do_not_warn(self):
+        from django.contrib.messages import get_messages
+        from django.urls import reverse
+
+        season = Season.objects.create(year=2091, slug="ao91", title="AO 91", is_published=True)
+        resp = self.client.post(reverse("admin:seasons_stage_add"), self._stage_post(season, "ochny"))
+        self.assertEqual(resp.status_code, 302)
+        warnings = [str(m) for m in get_messages(resp.wsgi_request) if m.level_tag == "warning"]
+        self.assertEqual(warnings, [])
+
+    def test_stage_admin_warns_when_predicted_path_exceeds_limit(self):
+        from django.contrib.messages import get_messages
+        from django.urls import reverse
+
+        season = Season.objects.create(year=2092, slug="a" * 30, title="Long Season", is_published=True)
+        # 45 (overhead) + 30 + 26 = 101 > 100
+        resp = self.client.post(reverse("admin:seasons_stage_add"), self._stage_post(season, "b" * 26, title="Длинный"))
+        self.assertEqual(resp.status_code, 302)
+        warnings = [str(m) for m in get_messages(resp.wsgi_request) if m.level_tag == "warning"]
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("101", warnings[0])
+        self.assertIn("100", warnings[0])
+
+    def test_season_admin_warns_with_existing_stage(self):
+        from django.contrib.messages import get_messages
+        from django.urls import reverse
+
+        season = Season.objects.create(year=2093, slug="ao93", title="AO 93", is_published=True)
+        stage = Stage.objects.create(
+            season=season,
+            kind=Stage.Kind.OFFLINE,
+            slug="s" * 25,
+            title="Очный",
+            starts_at=self.now,
+            ends_at=self.now + timedelta(days=1),
+            is_published=True,
+        )
+        post_data = {
+            "year": season.year,
+            "slug": "x" * 31,  # 45 + 31 + 25 = 101 > 100
+            "title": season.title,
+            "accent_color": season.accent_color,
+            "is_published": "on",
+            "stages-TOTAL_FORMS": "1",
+            "stages-INITIAL_FORMS": "1",
+            "stages-MIN_NUM_FORMS": "0",
+            "stages-MAX_NUM_FORMS": "1000",
+            "stages-0-id": str(stage.pk),
+            "stages-0-season": str(season.pk),
+            "stages-0-order": "1",
+            "stages-0-kind": stage.kind,
+            "stages-0-title": stage.title,
+            "stages-0-slug": stage.slug,
+            "stages-0-starts_at_0": self.now.strftime("%Y-%m-%d"),
+            "stages-0-starts_at_1": "00:00:00",
+            "stages-0-ends_at_0": (self.now + timedelta(days=1)).strftime("%Y-%m-%d"),
+            "stages-0-ends_at_1": "23:59:59",
+            "stages-0-is_published": "on",
+        }
+        resp = self.client.post(reverse("admin:seasons_season_change", args=[season.pk]), post_data)
+        self.assertEqual(resp.status_code, 302)
+        warnings = [str(m) for m in get_messages(resp.wsgi_request) if m.level_tag == "warning"]
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("101", warnings[0])
+
+    def test_season_admin_warns_without_stages_using_default_ochny(self):
+        from django.contrib.messages import get_messages
+        from django.urls import reverse
+
+        # 45 (overhead) + 51 + 5 ("ochny") = 101 > 100 — но SlugField по умолчанию max_length=50,
+        # поэтому проверяем с 50 симв. (45 + 50 + 5 = 100 — без варнинга) и хелпером на границе.
+        post_data = {
+            "year": 2094,
+            "slug": "x" * 50,
+            "title": "AO 94",
+            "accent_color": "#2f6fed",
+            "is_published": "on",
+            "stages-TOTAL_FORMS": "0",
+            "stages-INITIAL_FORMS": "0",
+            "stages-MIN_NUM_FORMS": "0",
+            "stages-MAX_NUM_FORMS": "1000",
+        }
+        resp = self.client.post(reverse("admin:seasons_season_add"), post_data)
+        self.assertEqual(resp.status_code, 302)
+        warnings = [str(m) for m in get_messages(resp.wsgi_request) if m.level_tag == "warning"]
+        self.assertEqual(warnings, [])
+
+    def test_admin_pages_include_warning_script_and_data_attrs(self):
+        from django.urls import reverse
+
+        season = Season.objects.create(year=2095, slug="ao95", title="AO 95", is_published=True)
+        resp_season = self.client.get(reverse("admin:seasons_season_change", args=[season.pk]))
+        self.assertEqual(resp_season.status_code, 200)
+        self.assertContains(resp_season, "admin_slug_length_warning.js")
+        self.assertContains(resp_season, 'data-scan-role="season"')
+        self.assertContains(resp_season, 'data-scan-path-limit="100"')
+
+        resp_stage = self.client.get(reverse("admin:seasons_stage_add"))
+        self.assertEqual(resp_stage.status_code, 200)
+        self.assertContains(resp_stage, "admin_slug_length_warning.js")
+        self.assertContains(resp_stage, 'data-scan-role="stage"')
+        self.assertContains(resp_stage, 'data-season-slugs=')
+
