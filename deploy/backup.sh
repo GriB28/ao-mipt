@@ -17,7 +17,13 @@
 set -eu
 
 OUT=/backups
-KEEP_DAYS="${BACKUP_KEEP_DAYS:-7}"
+KEEP_DAYS="${BACKUP_KEEP_DAYS:-3}"
+case "$KEEP_DAYS" in
+    ''|*[!0-9]*|0)
+        echo "backup: ОШИБКА — BACKUP_KEEP_DAYS должен быть положительным целым числом (получено: '$KEEP_DAYS')" >&2
+        exit 1
+        ;;
+esac
 HOUR="${BACKUP_HOUR_UTC:-00}"   # 00 UTC = 03:00 по Москве
 RECIPIENT="${BACKUP_AGE_RECIPIENT:-}"
 
@@ -30,6 +36,16 @@ fail() {
     echo "backup: ОШИБКА — $1" >&2
     rm -f "$OUT"/.db-*.tmp "$OUT"/.media-*.tmp
     return 1
+}
+
+prune_old() {
+    pattern="$1"
+    # Имена вида db-ГГГГ-ММ-ДД_ЧЧММ.dump* сортируются хронологически.
+    # Оставляем строго последние KEEP_DAYS файлов этого вида, чтобы и при
+    # ежедневном запуске, и при частых make deploy не переполнялся диск.
+    find "$OUT" -maxdepth 1 -type f -name "$pattern" | LC_ALL=C sort -r | sed -n "$((KEEP_DAYS + 1)),\$p" | while IFS= read -r old; do
+        rm -f -- "$old"
+    done
 }
 
 # Каждый шаг проверяется явно, а не через set -e: в ежедневном цикле
@@ -59,8 +75,9 @@ run_backup() {
     mv "$OUT/.media-$stamp.tmp" "$OUT/media-$stamp.tar.gz$ext" || { fail "mv"; return 1; }
     # Старые удаляем только после удачного бэкапа: полоса ошибок не должна
     # съесть последние хорошие копии.
-    find "$OUT" -maxdepth 1 \( -name 'db-*.dump*' -o -name 'media-*.tar.gz*' \) -mtime +"$KEEP_DAYS" -delete
-    echo "backup: готово — $(ls -1 "$OUT" | wc -l) файлов в /backups, храню $KEEP_DAYS дн."
+    prune_old 'db-*.dump*'
+    prune_old 'media-*.tar.gz*'
+    echo "backup: готово — $(ls -1 "$OUT" | wc -l) файлов в /backups, храню последние $KEEP_DAYS пар."
 }
 
 if [ "${1:-}" = now ]; then
@@ -68,7 +85,7 @@ if [ "${1:-}" = now ]; then
     exit 0
 fi
 
-echo "backup: ежедневно в ${HOUR}:xx UTC, храню ${KEEP_DAYS} дн."
+echo "backup: ежедневно в ${HOUR}:xx UTC, храню последние ${KEEP_DAYS} пар."
 while true; do
     today=$(date -u +%F)
     # «Настал час и сегодня ещё не делали», а не «ровно этот час»: если
