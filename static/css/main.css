@@ -742,10 +742,13 @@ a.btn.consent-alert-btn:hover {
 }
 
 .footer-grid {
-  display: grid;
-  gap: var(--space-5);
-  grid-template-columns: repeat(auto-fit, minmax(min(200px, 100%), 1fr));
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: var(--space-5) var(--space-6);
 }
+.footer-grid > div { flex: 1 1 160px; }
+.footer-grid > div:first-child { flex: 0 0 auto; max-width: 100%; }
 .footer-grid p { margin: 0 0 var(--space-2); }
 
 .footer-title {
@@ -757,13 +760,15 @@ a.btn.consent-alert-btn:hover {
 .footer-links { list-style: none; padding: 0; margin: 0; }
 .footer-links li { margin-bottom: var(--space-2); }
 
-/* Логотипы спонсоров — мелко, в одну строку, чтобы не растягивать
-   подвал по высоте: по размеру примерно как заголовок колонки. */
-.footer-sponsors { display: flex; align-items: center; gap: var(--space-4); flex-wrap: wrap; }
+/* Логотипы партнёров — в одну строку, чтобы не растягивать подвал по высоте. */
+.footer-sponsors { display: flex; align-items: center; gap: var(--space-4); flex-wrap: nowrap; }
 .footer-sponsors img { height: 28px; width: auto; max-width: 100%; opacity: 0.9; }
+.footer-sponsors img.footer-sponsor-lg { height: 44px; }
 
 @media (max-width: 720px) {
+  .footer-sponsors { flex-wrap: wrap; }
   .footer-sponsors img { height: 22px; }
+  .footer-sponsors img.footer-sponsor-lg { height: 34px; }
 }
 
 /* --- Мобильные ----------------------------------------------------------- */
