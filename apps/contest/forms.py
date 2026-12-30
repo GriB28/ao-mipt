@@ -143,14 +143,19 @@ class GradeForm(forms.ModelForm):
         return instance
 
 
+def format_reviewer_label(user):
+    """ФИО организатора из OrganizerProfile рядом с почтой (или только почта)."""
+    profile = getattr(user, "organizer_profile", None)
+    if profile and profile.full_name:
+        return f"{profile.full_name} ({user.email})"
+    return user.email
+
+
 class ReviewerChoiceField(forms.ModelMultipleChoiceField):
     """Отображает ФИО организатора из OrganizerProfile рядом с почтой."""
 
     def label_from_instance(self, obj):
-        profile = getattr(obj, "organizer_profile", None)
-        if profile and profile.full_name:
-            return f"{profile.full_name} ({obj.email})"
-        return obj.email
+        return format_reviewer_label(obj)
 
 
 class ProblemForm(forms.ModelForm):
@@ -194,7 +199,7 @@ class ProblemForm(forms.ModelForm):
             }),
         }
 
-    def __init__(self, *args, author=None, **kwargs):
+    def __init__(self, *args, author=None, include_reviewers=True, **kwargs):
         from apps.accounts.models import User
 
         super().__init__(*args, **kwargs)
@@ -215,6 +220,13 @@ class ProblemForm(forms.ModelForm):
         self.fields["attachments"].widget.attrs["data-max-mb"] = f"{limit:g}"
         if self.instance and self.instance.pk and self.instance.max_score is not None:
             self.initial["max_score"] = _plain(self.instance.max_score)
+
+        if not include_reviewers:
+            # При редактировании существующей задачи проверяющие сохраняются
+            # мгновенно отдельным AJAX-запросом, чтобы отправка основной формы
+            # не затёрла их состояние.
+            self.fields.pop("reviewers", None)
+            return
 
         reviewers_qs = (
             User.objects.filter(role=User.Role.ORGANIZER)

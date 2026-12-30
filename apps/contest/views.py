@@ -20,7 +20,7 @@ from apps.core.validators import validate_solution_file
 from apps.participation.models import Registration
 from apps.seasons.models import Season, Stage
 
-from .forms import GradeForm, ProblemForm, SubmissionForm
+from .forms import GradeForm, ProblemForm, SubmissionForm, format_reviewer_label
 from .models import Grade, Problem, ProblemAttachment, Score, Submission, SubmissionFile
 from .scoring import (
     format_cell_score,
@@ -763,6 +763,22 @@ def problem_new(request):
                   {"form": form, "problem": None, "is_admin": request.user.is_admin})
 
 
+def _reviewer_candidates(problem):
+    """Список организаторов (кроме автора) для мгновенного назначения проверяющих."""
+    assigned_ids = set(problem.reviewers.values_list("pk", flat=True))
+    qs = (
+        User.objects.filter(role=User.Role.ORGANIZER)
+        .select_related("organizer_profile")
+        .order_by("organizer_profile__last_name", "organizer_profile__first_name", "email")
+    )
+    if problem.created_by_id:
+        qs = qs.exclude(pk=problem.created_by_id)
+    return [
+        {"user": u, "label": format_reviewer_label(u), "assigned": u.pk in assigned_ids}
+        for u in qs
+    ]
+
+
 @login_required
 def problem_edit(request, pk):
     """Правка задачи и списка проверяющих автором или администратором.
@@ -774,7 +790,7 @@ def problem_edit(request, pk):
     problem = get_object_or_404(
         Problem.objects.editable_by(request.user).prefetch_related("attachments"), pk=pk
     )
-    form = ProblemForm(request.POST or None, request.FILES or None, instance=problem)
+    form = ProblemForm(request.POST or None, request.FILES or None, instance=problem, include_reviewers=False)
     is_admin = request.user.is_admin
 
     if request.method == "POST" and form.is_valid():
@@ -786,8 +802,10 @@ def problem_edit(request, pk):
         elif is_admin and "reject" in request.POST:
             if not comment:
                 messages.error(request, "Напишите автору, что исправить: без комментария отклонить нельзя.")
-                return render(request, "contest/problem_form.html",
-                              {"form": form, "problem": problem, "is_admin": is_admin})
+                return render(request, "contest/problem_form.html", {
+                    "form": form, "problem": problem, "is_admin": is_admin,
+                    "reviewer_candidates": _reviewer_candidates(problem),
+                })
             problem.status = Problem.Status.REJECTED
             problem.moderation_comment = comment
         elif "submit_for_review" in request.POST:
@@ -797,7 +815,6 @@ def problem_edit(request, pk):
             # иначе она так и останется помеченной как отклонённая.
             problem.status = Problem.Status.DRAFT
         problem.save()
-        form.save_m2m()
 
         # Обработка удаления отмеченных файлов
         delete_ids = request.POST.getlist("delete_attachments")
@@ -816,8 +833,65 @@ def problem_edit(request, pk):
         messages.success(request, _status_message(problem))
         return redirect("contest:problem_edit", pk=problem.pk)
 
-    return render(request, "contest/problem_form.html",
-                  {"form": form, "problem": problem, "is_admin": is_admin})
+    return render(request, "contest/problem_form.html", {
+        "form": form, "problem": problem, "is_admin": is_admin,
+        "reviewer_candidates": _reviewer_candidates(problem),
+    })
+
+
+@require_POST
+@login_required
+def problem_toggle_reviewer(request, pk):
+    """AJAX-выдача или снятие доступа организатору к проверке задачи."""
+    _require_reviewer(request.user)
+    problem = get_object_or_404(Problem.objects.editable_by(request.user), pk=pk)
+
+    if request.content_type == "application/json":
+        try:
+            data = json.loads(request.body)
+        except (TypeError, ValueError):
+            return JsonResponse({"error": "Некорректный JSON."}, status=400)
+    else:
+        data = request.POST
+
+    raw_id = data.get("reviewer_id")
+    try:
+        reviewer_id = int(raw_id)
+    except (TypeError, ValueError):
+        return JsonResponse({"error": "Некорректный reviewer_id."}, status=400)
+
+    raw_assigned = data.get("assigned")
+    if isinstance(raw_assigned, bool):
+        assigned = raw_assigned
+    elif isinstance(raw_assigned, str):
+        val = raw_assigned.strip().lower()
+        if val in ("true", "1", "yes", "on"):
+            assigned = True
+        elif val in ("false", "0", "no", "off"):
+            assigned = False
+        else:
+            return JsonResponse({"error": "Некорректное значение assigned."}, status=400)
+    else:
+        return JsonResponse({"error": "Некорректное значение assigned."}, status=400)
+
+    if problem.created_by_id and reviewer_id == problem.created_by_id:
+        return JsonResponse({"error": "Автор задачи уже имеет к ней полный доступ."}, status=400)
+
+    reviewer = User.objects.filter(pk=reviewer_id, role=User.Role.ORGANIZER).first()
+    if reviewer is None:
+        return JsonResponse({"error": "Можно назначать только пользователей с ролью «Организатор»."}, status=400)
+
+    if assigned:
+        problem.reviewers.add(reviewer)
+    else:
+        problem.reviewers.remove(reviewer)
+
+    return JsonResponse({
+        "status": "ok",
+        "reviewer_id": reviewer.pk,
+        "assigned": assigned,
+        "count": problem.reviewers.count(),
+    })
 
 
 @require_POST

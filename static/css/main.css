@@ -454,6 +454,7 @@ form p:has(> input[type=checkbox]):not(:has(input[type=file])) > input[type=chec
   font-weight: var(--weight-normal);
   color: var(--text-primary);
   cursor: pointer;
+  transition: background var(--transition);
 }
 .reviewers-option:hover {
   background: var(--bg-page);
@@ -464,6 +465,23 @@ form p:has(> input[type=checkbox]):not(:has(input[type=file])) > input[type=chec
   height: 18px;
   margin: 0;
   accent-color: var(--color-brand-500);
+}
+.reviewer-row-status {
+  margin-left: auto;
+  font-size: var(--text-xs);
+  font-weight: var(--weight-medium);
+  white-space: nowrap;
+  opacity: 0;
+  transition: opacity 0.25s ease;
+}
+.reviewer-row-status.is-visible {
+  opacity: 1;
+}
+.reviewer-row-status.is-ok {
+  color: var(--color-success-500);
+}
+.reviewer-row-status.is-error {
+  color: var(--color-danger-500);
 }
 
 /* Ряд кнопок под формой: на телефоне переносятся и встают одинаковой ширины. */

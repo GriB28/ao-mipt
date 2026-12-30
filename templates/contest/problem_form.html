@@ -164,6 +164,7 @@
                    data-reviewer-id="{{ item.user.pk }}"
                    {% if item.assigned %}checked{% endif %}>
             <span>{{ item.label }}</span>
+            <span class="reviewer-row-status" aria-live="polite"></span>
           </label>
         {% empty %}
           <span class="muted">Других организаторов пока нет.</span>
@@ -316,10 +317,26 @@
       }
 
       box.querySelectorAll(".js-reviewer-toggle").forEach(function (checkbox) {
+        const row = checkbox.closest(".reviewers-option");
+        const rowStatus = row ? row.querySelector(".reviewer-row-status") : null;
+        let rowTimer = null;
+
+        function showRowStatus(msg, isError) {
+          if (!rowStatus) return;
+          if (rowTimer) clearTimeout(rowTimer);
+          rowStatus.textContent = msg;
+          rowStatus.classList.remove("is-ok", "is-error");
+          rowStatus.classList.add(isError ? "is-error" : "is-ok", "is-visible");
+          rowTimer = setTimeout(function () {
+            rowStatus.classList.remove("is-visible");
+          }, isError ? 4000 : 2500);
+        }
+
         checkbox.addEventListener("change", function () {
           const reviewerId = Number(checkbox.dataset.reviewerId);
           const assigned = checkbox.checked;
           checkbox.disabled = true;
+          showRowStatus("Сохранение…", false);
 
           fetch(toggleUrl, {
             method: "POST",
@@ -342,11 +359,15 @@
             });
           })
           .then(function () {
+            const msg = assigned ? "✓ Добавлен" : "✓ Убран";
+            showRowStatus(msg, false);
             showIndicator(assigned ? "✓ Доступ выдан" : "✓ Доступ снят", false);
           })
           .catch(function (err) {
             checkbox.checked = !assigned;
-            showIndicator(err.message || "Ошибка сохранения", true);
+            const msg = err.message || "Ошибка сохранения";
+            showRowStatus("✕ Ошибка", true);
+            showIndicator(msg, true);
           })
           .finally(function () {
             checkbox.disabled = false;
