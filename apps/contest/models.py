@@ -110,16 +110,6 @@ class ProblemQuerySet(models.QuerySet):
             return self.all()
         return self.filter(created_by=user)
 
-    def manageable_by(self, user):
-        """Задачи в списке «Мои задачи»: свои, расшаренные для проверки, или все для админа."""
-        from apps.accounts.models import User
-
-        if not user.is_authenticated:
-            return self.none()
-        if user.is_superuser or user.role == User.Role.ADMIN:
-            return self.all()
-        return self.filter(models.Q(created_by=user) | models.Q(reviewers=user)).distinct()
-
 
 class Problem(TimeStampedModel):
     """
@@ -173,14 +163,6 @@ class Problem(TimeStampedModel):
         related_name="authored_problems", verbose_name="автор задачи",
         limit_choices_to={"role__in": ["organizer", "admin"]},
     )
-    reviewers = models.ManyToManyField(
-        settings.AUTH_USER_MODEL,
-        blank=True,
-        related_name="reviewed_problems",
-        verbose_name="дополнительные проверяющие",
-        help_text="Организаторы, у которых задача появится в «Моих задачах» с доступом к проверке решений",
-        limit_choices_to={"role": "organizer"},
-    )
 
     solution_pdf = models.FileField("разбор (PDF)", upload_to=problem_upload_path, blank=True,
                                     validators=[validate_upload_size])
@@ -228,7 +210,7 @@ class Problem(TimeStampedModel):
         return parts
 
     def can_be_edited_by(self, user) -> bool:
-        """Кто вправе редактировать задачу и управлять списком проверяющих: автор или админ."""
+        """Кто вправе редактировать задачу: автор или админ."""
         if not (user and user.is_authenticated):
             return False
         return user.is_admin or self.created_by_id == user.pk
@@ -482,3 +464,34 @@ class Score(TimeStampedModel):
     def __str__(self):
         pts_val = "–" if self.is_dash else (self.points if self.points is not None else "—")
         return f"{self.registration.user} — задача {self.problem.number}: {pts_val}"
+
+
+class OnlineStageComment(TimeStampedModel):
+    """Служебный комментарий организаторов по участнику на дистанционном этапе.
+
+    Участнику не показывается никогда (аналог VenueBooking.comment на очном этапе).
+    """
+
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.CASCADE,
+        related_name="online_stage_comments", verbose_name="участник",
+    )
+    stage = models.ForeignKey(
+        Stage, on_delete=models.CASCADE,
+        related_name="online_comments", verbose_name="этап",
+    )
+    comment = models.TextField("комментарий организаторов", blank=True)
+    updated_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="+", verbose_name="кто обновил",
+    )
+
+    class Meta:
+        verbose_name = "комментарий к дистанционному этапу"
+        verbose_name_plural = "комментарии к дистанционным этапам"
+        constraints = [
+            models.UniqueConstraint(fields=["user", "stage"], name="unique_online_comment_per_stage"),
+        ]
+
+    def __str__(self):
+        return f"{self.user} — {self.stage}"
