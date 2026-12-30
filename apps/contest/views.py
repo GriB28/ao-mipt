@@ -711,19 +711,26 @@ def _safe_back(request, url):
 
 @login_required
 def problem_manage(request):
-    """Список задач пользователя: свои, расшаренные для проверки, или все для админа."""
+    """Список задач текущего сезона и текущего онлайн-этапа: свои, расшаренные или все для админа."""
     _require_reviewer(request.user)
-    problems_qs = (
-        Problem.objects.manageable_by(request.user)
-        .select_related("stage", "created_by")
-        .prefetch_related("reviewers", "reviewers__organizer_profile")
-        .annotate(submission_count=models.Count("submissions", filter=models.Q(submissions__is_latest=True)))
-        .order_by("stage__order", "number")
-    )
-    problems = list(problems_qs)
+    season = Season.objects.active()
+    stage = _online_stage(season)
+    if season and stage:
+        problems_qs = (
+            Problem.objects.manageable_by(request.user)
+            .filter(stage__season=season, stage=stage)
+            .select_related("stage", "created_by")
+            .prefetch_related("reviewers", "reviewers__organizer_profile")
+            .annotate(submission_count=models.Count("submissions", filter=models.Q(submissions__is_latest=True)))
+        )
+        problems = sorted(problems_qs, key=lambda p: p.sort_key)
+    else:
+        problems = []
     for p in problems:
         p.can_edit = p.can_be_edited_by(request.user)
     return render(request, "contest/problem_manage.html", {
+        "season": season,
+        "stage": stage,
         "problems": problems,
         "pending_count": sum(1 for p in problems if p.status == Problem.Status.PENDING),
     })
