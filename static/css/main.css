@@ -1614,6 +1614,9 @@ pre { overflow-x: auto; }
   text-align: center;
   white-space: normal;
 }
+.online-grading-table td.cell-online-task.cell-annulled {
+  background: var(--color-danger-100);
+}
 .online-grading-table td.cell-participant,
 .online-grading-table th:first-child {
   position: sticky;
@@ -1678,6 +1681,11 @@ pre { overflow-x: auto; }
   outline: 2px solid var(--color-brand-500);
   outline-offset: 1px;
   border-color: var(--color-brand-500);
+}
+input.score-readonly {
+  background: var(--bg-muted);
+  color: var(--text-secondary);
+  cursor: not-allowed;
 }
 
 .file-chip {

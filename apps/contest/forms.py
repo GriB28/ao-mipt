@@ -90,10 +90,15 @@ class GradeForm(forms.ModelForm):
         max_digits=6,
         decimal_places=2,
     )
+    annulled = forms.BooleanField(
+        label="Аннулировать решение",
+        required=False,
+        help_text="Скат или нейрослоп?",
+    )
 
     class Meta:
         model = Grade
-        fields = ("score", "comment", "status")
+        fields = ("score", "annulled", "comment", "status")
         widgets = {
             "comment": forms.Textarea(attrs={"rows": 4,
                                              "placeholder": "Что именно не зачтено — это увидит участник"}),
@@ -104,8 +109,11 @@ class GradeForm(forms.ModelForm):
         self.max_score = max_score
         if max_score is not None:
             self.fields["score"].help_text = f"Максимум за задачу: {_plain(max_score)}"
-        if self.instance and self.instance.pk and getattr(self.instance, "is_dash", False):
-            self.initial["score"] = CANONICAL_DASH
+        if self.instance and self.instance.pk:
+            if getattr(self.instance, "is_dash", False):
+                self.initial["score"] = CANONICAL_DASH
+            if self.instance.status == Grade.Status.ANNULLED:
+                self.initial["annulled"] = True
 
     def clean_score(self):
         score = self.cleaned_data.get("score")
@@ -121,6 +129,16 @@ class GradeForm(forms.ModelForm):
 
     def clean(self):
         cleaned_data = super().clean()
+        annulled = cleaned_data.get("annulled") or cleaned_data.get("status") == Grade.Status.ANNULLED
+        if annulled:
+            cleaned_data["status"] = Grade.Status.ANNULLED
+            cleaned_data["score"] = Decimal("0")
+            cleaned_data["is_dash"] = False
+            # Убираем возможную ошибку валидации балла, если решение аннулируется.
+            if "score" in self._errors:
+                del self._errors["score"]
+            return cleaned_data
+
         raw_score = (
             self.data.get(self.add_prefix("score"))
             if hasattr(self, "add_prefix")
@@ -128,16 +146,21 @@ class GradeForm(forms.ModelForm):
         )
         if raw_score is None:
             raw_score = self.data.get("score")
-        if is_dash(raw_score):
-            self.cleaned_data["is_dash"] = True
-        else:
-            self.cleaned_data["is_dash"] = False
+        cleaned_data["is_dash"] = is_dash(raw_score)
+
+        # Если выставлен балл и статус остался «Не проверено», автоматически переводим в «Проверено».
+        if cleaned_data.get("score") is not None and cleaned_data.get("status") == Grade.Status.NEW:
+            cleaned_data["status"] = Grade.Status.GRADED
         return cleaned_data
 
     def save(self, commit=True):
         instance = super().save(commit=False)
         if "is_dash" in self.cleaned_data:
             instance.is_dash = self.cleaned_data["is_dash"]
+        if self.cleaned_data.get("status") == Grade.Status.ANNULLED:
+            instance.status = Grade.Status.ANNULLED
+            instance.score = Decimal("0")
+            instance.is_dash = False
         if commit:
             instance.save()
         return instance
