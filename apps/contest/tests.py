@@ -1482,3 +1482,164 @@ class OnlineReviewMatrixTests(TestCase):
         self.assertNotContains(resp, reverse("contest:problem_detail", args=[p_off.pk]))
 
 
+class ProblemSharingTest(TestCase):
+    """Шейринг доступа к проверке задач между организаторами через «Мои задачи»."""
+
+    def setUp(self):
+        from apps.accounts.models import OrganizerProfile
+
+        now = timezone.now()
+        self.season = Season.objects.create(
+            year=2030, slug="share-2030", title="Сезон 2030", is_active=True, is_published=True,
+        )
+        self.stage = Stage.objects.create(
+            season=self.season, kind=Stage.Kind.ONLINE, slug="online-share",
+            title="Дистанционный этап", order=1,
+            starts_at=now - timedelta(days=1), ends_at=now + timedelta(days=5),
+            is_published=True,
+        )
+        self.admin = User.objects.create_superuser(
+            "adm_share@e.ru", "olymp12345",
+        )
+        self.author = User.objects.create_user(
+            "author_share@e.ru", "olymp12345", role=User.Role.ORGANIZER,
+        )
+        self.shared_org = User.objects.create_user(
+            "shared_org@e.ru", "olymp12345", role=User.Role.ORGANIZER,
+        )
+        OrganizerProfile.objects.create(
+            user=self.shared_org, last_name="Петров", first_name="Пётр",
+        )
+        self.other_org = User.objects.create_user(
+            "other_org@e.ru", "olymp12345", role=User.Role.ORGANIZER,
+        )
+        self.participant = User.objects.create_user(
+            "kid_share@e.ru", "olymp12345", role=User.Role.PARTICIPANT,
+        )
+        self.problem = Problem.objects.create(
+            stage=self.stage,
+            number="1",
+            title="Расшаренная задача",
+            statement_html="<p>Условие.</p>",
+            status=Problem.Status.APPROVED,
+            created_by=self.author,
+        )
+        self.submission = Submission.objects.create(user=self.participant, problem=self.problem)
+
+    def _edit_payload(self, **extra):
+        return {
+            "stage": self.stage.pk,
+            "number": "1",
+            "title": "Расшаренная задача",
+            "statement_html": "<p>Условие.</p>",
+        } | extra
+
+    def test_author_shares_problem_via_edit_form(self):
+        self.client.force_login(self.author)
+        edit_url = reverse("contest:problem_edit", args=[self.problem.pk])
+        page = self.client.get(edit_url)
+        self.assertContains(page, "Петров Пётр (shared_org@e.ru)")
+        # Автор не предлагается как дополнительный проверяющий своей же задачи.
+        self.assertNotIn(self.author, page.context["form"].fields["reviewers"].queryset)
+        # Админ и участник тоже не входят в список.
+        self.assertNotIn(self.admin, page.context["form"].fields["reviewers"].queryset)
+        self.assertNotIn(self.participant, page.context["form"].fields["reviewers"].queryset)
+
+        resp = self.client.post(edit_url, self._edit_payload(reviewers=[self.shared_org.pk]))
+        self.assertRedirects(resp, edit_url)
+        self.assertEqual(list(self.problem.reviewers.all()), [self.shared_org])
+
+        # Повторное сохранение без галочек снимает доступ.
+        self.client.post(edit_url, self._edit_payload())
+        self.assertFalse(self.problem.reviewers.exists())
+
+    def test_author_shares_problem_on_creation(self):
+        self.client.force_login(self.author)
+        resp = self.client.post(reverse("contest:problem_new"), {
+            "stage": self.stage.pk,
+            "number": "2",
+            "title": "Новая с проверяющим",
+            "statement_html": "<p>Условие 2.</p>",
+            "reviewers": [self.shared_org.pk],
+        })
+        created = Problem.objects.get(number="2")
+        self.assertRedirects(resp, reverse("contest:problem_edit", args=[created.pk]))
+        self.assertEqual(list(created.reviewers.all()), [self.shared_org])
+
+    def test_cannot_assign_participant_or_admin_as_reviewer(self):
+        self.client.force_login(self.author)
+        edit_url = reverse("contest:problem_edit", args=[self.problem.pk])
+        for bad_user in (self.participant, self.admin, self.author):
+            with self.subTest(bad_user=bad_user.email):
+                self.client.post(edit_url, self._edit_payload(reviewers=[bad_user.pk]))
+                self.assertFalse(self.problem.reviewers.exists())
+
+    def test_shared_organizer_sees_problem_in_manage_with_review_only_access(self):
+        self.problem.reviewers.add(self.shared_org)
+
+        # Расшаренный организатор видит задачу в «Моих задачах» со ссылкой на проверку, но без правки.
+        self.client.force_login(self.shared_org)
+        manage_resp = self.client.get(reverse("contest:problem_manage"))
+        self.assertEqual(manage_resp.status_code, 200)
+        self.assertContains(manage_resp, "Расшаренная задача")
+        self.assertContains(manage_resp, f"{reverse('contest:review_list')}?problem={self.problem.pk}")
+        self.assertContains(manage_resp, "Проверить (1)")
+        self.assertContains(manage_resp, "Только проверка")
+        self.assertNotContains(manage_resp, reverse("contest:problem_edit", args=[self.problem.pk]))
+
+        # На странице задачи кнопки «Редактировать задачу» тоже нет, а проверка доступна.
+        detail_resp = self.client.get(reverse("contest:problem_detail", args=[self.problem.pk]))
+        self.assertNotContains(detail_resp, reverse("contest:problem_edit", args=[self.problem.pk]))
+        self.assertContains(detail_resp, f"{reverse('contest:review_list')}?problem={self.problem.pk}")
+
+        # Редактирование и удаление вложений закрыты (404).
+        edit_url = reverse("contest:problem_edit", args=[self.problem.pk])
+        self.assertEqual(self.client.get(edit_url).status_code, 404)
+        self.assertEqual(self.client.post(edit_url, self._edit_payload(title="Взлом")).status_code, 404)
+        self.problem.refresh_from_db()
+        self.assertEqual(self.problem.title, "Расшаренная задача")
+
+        # Проверка решений доступна.
+        self.assertEqual(self.client.get(reverse("contest:review_detail", args=[self.submission.pk])).status_code, 200)
+
+    def test_unshared_organizer_does_not_see_problem_in_manage_but_can_review_on_site(self):
+        self.problem.reviewers.add(self.shared_org)
+
+        self.client.force_login(self.other_org)
+        manage_resp = self.client.get(reverse("contest:problem_manage"))
+        self.assertNotContains(manage_resp, "Расшаренная задача")
+
+        # Багфикс: не-автор не видит ссылку на редактирование на странице задачи.
+        detail_resp = self.client.get(reverse("contest:problem_detail", args=[self.problem.pk]))
+        self.assertNotContains(detail_resp, reverse("contest:problem_edit", args=[self.problem.pk]))
+
+        # При этом общая очередь /online/review/ остаётся открытой всем организаторам.
+        self.assertEqual(self.client.get(reverse("contest:review_list")).status_code, 200)
+        self.assertEqual(self.client.get(reverse("contest:review_detail", args=[self.submission.pk])).status_code, 200)
+
+    def test_admin_can_share_on_site_and_in_django_admin(self):
+        # На сайте
+        self.client.force_login(self.admin)
+        edit_url = reverse("contest:problem_edit", args=[self.problem.pk])
+        self.client.post(edit_url, self._edit_payload(reviewers=[self.shared_org.pk]))
+        self.assertEqual(list(self.problem.reviewers.all()), [self.shared_org])
+
+        # В Django-админке
+        admin_url = reverse("admin:contest_problem_change", args=[self.problem.pk])
+        admin_page = self.client.get(admin_url)
+        self.assertEqual(admin_page.status_code, 200)
+        self.assertContains(admin_page, "Дополнительные проверяющие")
+        changelist = self.client.get(reverse("admin:contest_problem_changelist"))
+        self.assertEqual(changelist.status_code, 200)
+        self.assertContains(changelist, "Петров Пётр")
+
+    def test_manage_shows_reviewers_column_to_author(self):
+        self.problem.reviewers.add(self.shared_org)
+        self.client.force_login(self.author)
+        resp = self.client.get(reverse("contest:problem_manage"))
+        self.assertContains(resp, "Проверяющие")
+        self.assertContains(resp, reverse("contest:problem_edit", args=[self.problem.pk]))
+        self.assertContains(resp, f"{reverse('contest:review_list')}?problem={self.problem.pk}")
+
+
+
