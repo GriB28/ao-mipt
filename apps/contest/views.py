@@ -482,7 +482,7 @@ def _get_online_grading_context(request, season, stage):
                 continue
 
         has_todo = any(
-            not hasattr(s, "grade") or s.grade.status != Grade.Status.GRADED
+            not hasattr(s, "grade") or s.grade.status not in (Grade.Status.GRADED, Grade.Status.ANNULLED)
             for s in user_subs.values()
         )
         if has_todo:
@@ -701,7 +701,10 @@ def review_save_grade(request):
             problem__stage=sub.problem.stage,
             problem__status=Problem.Status.APPROVED,
         )
-        .filter(models.Q(grade__isnull=True) | ~models.Q(grade__status=Grade.Status.GRADED))
+        .filter(
+            models.Q(grade__isnull=True)
+            | ~models.Q(grade__status__in=(Grade.Status.GRADED, Grade.Status.ANNULLED))
+        )
         .values("user_id")
         .distinct()
         .count()

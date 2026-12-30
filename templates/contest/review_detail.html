@@ -64,3 +64,56 @@
   </div>
 </div>
 {% endblock %}
+
+{% block scripts %}
+<script>
+(function() {
+  const scoreInput = document.getElementById("id_score");
+  const annulledCheckbox = document.getElementById("id_annulled");
+  const statusSelect = document.getElementById("id_status");
+  if (!scoreInput || !annulledCheckbox || !statusSelect) return;
+
+  function syncAnnulledUI(isAnnulled) {
+    annulledCheckbox.checked = isAnnulled;
+    scoreInput.readOnly = isAnnulled;
+    scoreInput.classList.toggle("score-readonly", isAnnulled);
+    if (isAnnulled) {
+      scoreInput.value = "0";
+      statusSelect.value = "annulled";
+    }
+  }
+
+  if (annulledCheckbox.checked || statusSelect.value === "annulled") {
+    syncAnnulledUI(true);
+  }
+
+  annulledCheckbox.addEventListener("change", function() {
+    if (this.checked) {
+      syncAnnulledUI(true);
+    } else {
+      syncAnnulledUI(false);
+      if (statusSelect.value === "annulled") {
+        statusSelect.value = scoreInput.value.trim() !== "" ? "graded" : "new";
+      }
+    }
+  });
+
+  statusSelect.addEventListener("change", function() {
+    if (this.value === "annulled") {
+      syncAnnulledUI(true);
+    } else {
+      annulledCheckbox.checked = false;
+      scoreInput.readOnly = false;
+      scoreInput.classList.remove("score-readonly");
+    }
+  });
+
+  scoreInput.addEventListener("input", function() {
+    if (annulledCheckbox.checked) return;
+    if (this.value.trim() !== "" && (statusSelect.value === "new" || statusSelect.value === "in_review")) {
+      statusSelect.value = "graded";
+    }
+  });
+})();
+</script>
+{% endblock %}

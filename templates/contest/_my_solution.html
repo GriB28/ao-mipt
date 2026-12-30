@@ -10,6 +10,7 @@
     {% with g=sub.grade %}
       {% if not g or g.status == "new" %}<span class="badge none">ждёт проверки</span>
       {% elif g.status == "in_review" %}<span class="badge warn">проверяется</span>
+      {% elif g.status == "annulled" and sub.problem.stage.results_published %}<span class="badge err">аннулировано</span>
       {% else %}<span class="badge ok">проверено</span>{% endif %}
     {% endwith %}
   </div>
@@ -48,7 +49,7 @@
           {{ g.comment|linebreaks }}
         {% endif %}
       </div>
-    {% elif sub.grade and sub.grade.status == "graded" %}
+    {% elif sub.grade.status == "graded" or sub.grade.status == "annulled" %}
       <p class="muted">Балл появится, когда опубликуют результаты этапа.</p>
     {% endif %}
   {% endwith %}

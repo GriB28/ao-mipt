@@ -78,7 +78,7 @@
             <br><small class="muted">{{ row.user.email }}</small>
           </td>
           {% for cell in row.cells %}
-            <td class="cell-online-task">
+            <td class="cell-online-task{% if cell.status == 'annulled' %} cell-annulled{% endif %}">
               {% if cell.submission %}
                 <div class="online-cell-wrap" id="sub-cell-{{ cell.submission.pk }}">
                   <input type="text" inputmode="decimal"
@@ -95,7 +95,9 @@
                      title="Открыть решение и файлы">Решение</a>
                   <div class="online-status-line">
                     {% if cell.submission.is_late %}<span class="badge warn badge-xs">позже</span>{% endif %}
-                    {% if cell.status == 'graded' %}
+                    {% if cell.status == 'annulled' %}
+                      <span class="badge err badge-xs js-status-badge" data-sub-id="{{ cell.submission.pk }}">аннулировано</span>
+                    {% elif cell.status == 'graded' %}
                       <span class="badge ok badge-xs js-status-badge" data-sub-id="{{ cell.submission.pk }}">проверено</span>
                     {% else %}
                       <span class="badge none badge-xs js-status-badge" data-sub-id="{{ cell.submission.pk }}">не проверено</span>
@@ -212,14 +214,20 @@
   function updateStatusBadge(subId, gradeStatus) {
     const badge = document.querySelector('.js-status-badge[data-sub-id="' + subId + '"]');
     if (!badge) return;
-    if (gradeStatus === "graded") {
-      badge.classList.remove("none");
+    const cell = badge.closest("td.cell-online-task");
+    badge.classList.remove("none", "ok", "err");
+    if (gradeStatus === "annulled") {
+      badge.classList.add("err");
+      badge.textContent = "аннулировано";
+      if (cell) cell.classList.add("cell-annulled");
+    } else if (gradeStatus === "graded") {
       badge.classList.add("ok");
       badge.textContent = "проверено";
+      if (cell) cell.classList.remove("cell-annulled");
     } else {
-      badge.classList.remove("ok");
       badge.classList.add("none");
       badge.textContent = "не проверено";
+      if (cell) cell.classList.remove("cell-annulled");
     }
   }
 
