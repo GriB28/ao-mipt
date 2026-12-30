@@ -411,6 +411,61 @@ form p:has(> input[type=checkbox]):not(:has(input[type=file])) > input[type=chec
 }
 .moderation legend { padding: 0 var(--space-2); font-weight: var(--weight-medium); }
 
+/* Блок выбора дополнительных проверяющих в форме задачи. */
+.reviewers-box {
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+  background: var(--bg-muted);
+  padding: var(--space-4);
+  margin: var(--space-5) 0;
+}
+.reviewers-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  margin: 0 0 var(--space-1);
+}
+.reviewers-title {
+  font-weight: var(--weight-medium);
+  font-size: var(--text-base);
+  color: var(--text-primary);
+  margin: 0;
+}
+.reviewers-box .helptext {
+  margin: 0 0 var(--space-3);
+}
+.reviewers-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  max-height: 16rem;
+  overflow-y: auto;
+  padding: var(--space-1) 0;
+}
+.reviewers-option {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  margin: 0;
+  padding: var(--space-1) var(--space-2);
+  border-radius: var(--radius-sm);
+  font-size: var(--text-sm);
+  font-weight: var(--weight-normal);
+  color: var(--text-primary);
+  cursor: pointer;
+}
+.reviewers-option:hover {
+  background: var(--bg-page);
+}
+.reviewers-option input[type=checkbox] {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  margin: 0;
+  accent-color: var(--color-brand-500);
+}
+
 /* Ряд кнопок под формой: на телефоне переносятся и встают одинаковой ширины. */
 .actions { display: flex; flex-wrap: wrap; gap: var(--space-2) var(--space-3); }
 @media (max-width: 480px) {
