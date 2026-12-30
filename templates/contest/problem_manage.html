@@ -11,12 +11,11 @@
 <p><a class="btn" href="{% url 'contest:problem_new' %}">Добавить задачу</a></p>
 
 <table class="table-stack">
-  <thead><tr><th>Задача</th><th>Этап</th><th>№</th><th>Статус</th><th>Автор</th><th>Проверяющие</th><th>Решения</th><th></th></tr></thead>
+  <thead><tr><th>Задача</th><th>№</th><th>Статус</th><th>Автор</th><th>Проверяющие</th><th>Решения</th><th></th></tr></thead>
   <tbody>
   {% for p in problems %}
     <tr>
       <td><a href="{% url 'contest:problem_detail' p.pk %}">{{ p.title }}</a></td>
-      <td data-label="Этап" class="muted">{{ p.stage.title }}</td>
       <td data-label="№">{{ p.number }}</td>
       <td data-label="Статус"><div>
         {% if p.status == "approved" %}<span class="badge ok">{{ p.get_status_display }}</span>
@@ -40,7 +39,7 @@
       </td>
     </tr>
   {% empty %}
-    <tr><td colspan="8" class="muted">Задач пока нет.</td></tr>
+    <tr><td colspan="7" class="muted">Задач пока нет.</td></tr>
   {% endfor %}
   </tbody>
 </table>
