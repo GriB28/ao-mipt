@@ -1,13 +1,16 @@
 import json
+import time
+from datetime import date
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
+from urllib.parse import parse_qs, urlencode, urlparse
 
 from django.conf import settings
 from django.contrib import messages
 from django.contrib.auth.decorators import login_required
 from django.core.exceptions import PermissionDenied, ValidationError
-from django.db import models, transaction
-from django.http import Http404, JsonResponse
+from django.db import OperationalError, models, transaction
+from django.http import Http404, HttpResponse, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
 from django.utils import timezone
@@ -20,8 +23,9 @@ from apps.core.validators import validate_solution_file
 from apps.participation.models import Registration
 from apps.seasons.models import Season, Stage
 
-from .forms import GradeForm, ProblemForm, SubmissionForm, format_reviewer_label
-from .models import Grade, Problem, ProblemAttachment, Score, Submission, SubmissionFile
+from .export import generate_online_grading_excel
+from .forms import GradeForm, ProblemForm, SubmissionForm
+from .models import Grade, OnlineStageComment, Problem, ProblemAttachment, Score, Submission, SubmissionFile
 from .scoring import (
     format_cell_score,
     format_points,
@@ -72,18 +76,81 @@ def _email_unconfirmed(user):
     return user.is_authenticated and user.is_participant and not user.email_confirmed
 
 
+ALLOWED_ONLINE_TABS = ("tasks", "manage", "new", "grading")
+
+
 def problem_list(request):
-    """Тур: расписание видно всем, сами задачи — только вошедшим участникам."""
+    """Дистанционный тур: для участников — задачи этапа; для организаторов — вкладки."""
     if _email_unconfirmed(request.user):
         messages.info(request, "Подтвердите почту, чтобы открыть задачи.")
         return redirect("accounts:resend_confirmation")
     season = Season.objects.active()
     stage = _online_stage(season)
-    problems = (list(Problem.objects.visible().filter(stage=stage))
-                if stage and request.user.is_authenticated else [])
+    is_manager = request.user.is_authenticated and request.user.is_manager
 
-    # К каждой задаче — последняя попытка участника, чтобы в списке
-    # было видно не только «сдано», но и когда.
+    tab = request.GET.get("tab", "tasks")
+    if not is_manager or tab not in ALLOWED_ONLINE_TABS:
+        tab = "tasks"
+
+    context = {
+        "season": season,
+        "stage": stage,
+        "tab": tab,
+        "problems": [],
+        "practice": None,
+        "offline_twin": _twin_stage(stage, Stage.Kind.OFFLINE),
+    }
+
+    if tab == "manage":
+        context.update(_get_online_manage_context(request, season, stage))
+        response = render(request, "contest/problem_list.html", context)
+        response["Cache-Control"] = "private, no-store"
+        return response
+
+    if tab == "new":
+        form = ProblemForm(request.POST or None, request.FILES or None)
+        if request.method == "POST" and form.is_valid():
+            problem = form.save(commit=False)
+            problem.created_by = request.user
+            if request.user.is_admin and "approve" in request.POST:
+                problem.status = Problem.Status.APPROVED
+            elif "submit_for_review" in request.POST:
+                problem.status = Problem.Status.PENDING
+            else:
+                problem.status = Problem.Status.DRAFT
+            problem.save()
+            new_attachments = form.save_attachments(problem)
+            if new_attachments:
+                messages.info(request, f"Прикреплено файлов: {len(new_attachments)}.")
+            messages.success(request, _status_message(problem))
+            return redirect("contest:problem_edit", pk=problem.pk)
+        context["form"] = form
+        context["is_admin"] = request.user.is_admin
+        context["problem"] = None
+        response = render(request, "contest/problem_list.html", context)
+        response["Cache-Control"] = "private, no-store"
+        return response
+
+    if tab == "grading":
+        grading_ctx = _get_online_grading_context(request, season, stage)
+        context.update(grading_ctx)
+        if request.method == "POST":
+            saved, has_errors = _save_all_online_scores(request, grading_ctx["submissions_qs"], stage=stage, users_map=grading_ctx["users_map"])
+            if saved > 0:
+                messages.success(request, f"Сохранено оценок и данных: {saved}.")
+            elif not has_errors:
+                messages.info(request, "Нет изменений для сохранения.")
+            return redirect(request.get_full_path())
+        response = render(request, "contest/problem_list.html", context)
+        response["Cache-Control"] = "private, no-store"
+        return response
+
+    # tab == "tasks"
+    problems = (
+        list(Problem.objects.visible().filter(stage=stage))
+        if stage and request.user.is_authenticated
+        else []
+    )
     if request.user.is_authenticated and stage:
         latest = {
             s.problem_id: s
@@ -92,14 +159,9 @@ def problem_list(request):
         for problem in problems:
             problem.my_submission = latest.get(problem.pk)
 
-    from apps.venues.models import Venue
-
-    return render(request, "contest/problem_list.html", {
-        "season": season, "stage": stage, "problems": problems,
-        "practice": _practice_problem(season) if request.user.is_authenticated else None,
-        "my_venues": Venue.objects.managed_by(request.user),
-        "offline_twin": _twin_stage(stage, Stage.Kind.OFFLINE),
-    })
+    context["problems"] = problems
+    context["practice"] = _practice_problem(season) if request.user.is_authenticated else None
+    return render(request, "contest/problem_list.html", context)
 
 
 def _problem_page(request, problem, form=None):
@@ -328,143 +390,89 @@ _format_points = format_points
 _format_cell_score = format_cell_score
 
 
-@login_required
-def review_list(request):
-    """Сводная ведомость проверки дистанционного тура: матрица участников и задач."""
-    _require_reviewer(request.user)
+def _retry_on_db_lock(func, max_attempts=4):
+    """Повторяет операцию при временной блокировке SQLite базы данных."""
+    for attempt in range(max_attempts):
+        try:
+            return func()
+        except OperationalError as exc:
+            if "locked" in str(exc).lower() and attempt < max_attempts - 1:
+                time.sleep(0.15 * (attempt + 1))
+            else:
+                raise
 
-    season = Season.objects.active()
-    stage = _online_stage(season)
 
-    # Задачи текущего этапа (или все одобренные с решениями)
-    if stage:
-        problems = list(stage.problems.filter(status=Problem.Status.APPROVED))
+def _get_online_manage_context(request, season, stage):
+    """Контекст вкладки «Мои задачи» текущего сезона и текущего онлайн-этапа."""
+    if season and stage:
+        problems_qs = (
+            Problem.objects.editable_by(request.user)
+            .filter(stage__season=season, stage=stage)
+            .select_related("stage", "created_by")
+            .annotate(submission_count=models.Count("submissions", filter=models.Q(submissions__is_latest=True)))
+        )
+        problems = sorted(problems_qs, key=lambda p: p.sort_key)
     else:
-        problems = list(Problem.objects.filter(status=Problem.Status.APPROVED))
-    problems.sort(key=lambda p: p.sort_key)
+        problems = []
     for p in problems:
-        p.max_score_plain = _format_points(p.max_score)
+        p.can_edit = p.can_be_edited_by(request.user)
+    return {
+        "manage_problems": problems,
+        "pending_count": sum(1 for p in problems if p.status == Problem.Status.PENDING),
+    }
 
-    problem_id = request.GET.get("problem", "").strip()
-    status_filter = request.GET.get("status", "todo")
+
+def _get_online_grading_context(request, season, stage):
+    """Контекст общей ведомости проверки дистанционного тура (и её XLSX-выгрузки)."""
+    if stage:
+        all_problems = list(stage.problems.filter(status=Problem.Status.APPROVED))
+    else:
+        all_problems = []
+    all_problems.sort(key=lambda p: p.sort_key)
+    for p in all_problems:
+        p.max_score_plain = _format_points(p.max_score) if p.max_score is not None else ""
+
+    selected_problem_id = request.GET.get("problem", "").strip()
+    if selected_problem_id and selected_problem_id.isdigit():
+        pid = int(selected_problem_id)
+        displayed_problems = [p for p in all_problems if p.pk == pid]
+        if not displayed_problems:
+            displayed_problems = all_problems
+            selected_problem_id = ""
+    else:
+        displayed_problems = all_problems
+        selected_problem_id = ""
+
+    status_filter = request.GET.get("status", "all").strip()
+    if status_filter not in ("all", "todo", "graded"):
+        status_filter = "all"
     search_query = request.GET.get("q", "").strip()
 
-    # Все последние решения по этим задачам
     submissions_qs = (
-        Submission.objects.filter(is_latest=True, problem__in=problems)
-        .select_related("problem", "user", "user__profile", "grade")
-        .prefetch_related("files")
+        Submission.objects.filter(is_latest=True, problem__in=displayed_problems)
+        .select_related("problem", "problem__stage", "problem__stage__season", "user", "user__profile", "grade")
         .order_by("created_at")
     )
 
-    if problem_id and problem_id.isdigit():
-        submissions_qs = submissions_qs.filter(problem_id=int(problem_id))
-
-    # Сгруппируем по пользователям
     user_submissions = {}
-    users_order = []
+    users_map = {}
     for sub in submissions_qs:
-        if sub.user not in user_submissions:
-            user_submissions[sub.user] = {}
-            users_order.append(sub.user)
-        user_submissions[sub.user][sub.problem_id] = sub
+        if sub.user_id not in user_submissions:
+            user_submissions[sub.user_id] = {}
+            users_map[sub.user_id] = sub.user
+        user_submissions[sub.user_id][sub.problem_id] = sub
 
-    # Обработка POST сохранения всей таблицы
-    if request.method == "POST":
-        saved = 0
-        has_errors = False
-        for sub in submissions_qs:
-            raw = request.POST.get(f"score_{sub.pk}")
-            if raw is not None:
-                raw = raw.strip()
-                if raw == "":
-                    if hasattr(sub, "grade") and sub.grade.score is not None:
-                        sub.grade.score = None
-                        sub.grade.is_dash = False
-                        sub.grade.status = Grade.Status.NEW
-                        sub.grade.save()
-                        Score.objects.filter(
-                            registration__user=sub.user, problem=sub.problem
-                        ).delete()
-                        saved += 1
-                elif is_dash(raw):
-                    points = Decimal("0")
-                    grade, _ = Grade.objects.get_or_create(submission=sub)
-                    grade.score = points
-                    grade.is_dash = True
-                    grade.reviewer = request.user
-                    grade.status = Grade.Status.GRADED
-                    grade.save()
+    comments_map = {}
+    if stage and users_map:
+        comments_map = {
+            c.user_id: c.comment
+            for c in OnlineStageComment.objects.filter(stage=stage, user_id__in=users_map.keys())
+        }
 
-                    reg, _ = Registration.objects.get_or_create(
-                        user=sub.user, season=sub.problem.stage.season
-                    )
-                    Score.objects.update_or_create(
-                        registration=reg,
-                        problem=sub.problem,
-                        defaults={
-                            "points": points,
-                            "is_dash": True,
-                            "entered_by": request.user,
-                            "is_skipped": False,
-                        },
-                    )
-                    saved += 1
-                else:
-                    try:
-                        points = Decimal(raw.replace(",", "."))
-                    except InvalidOperation:
-                        messages.error(request, f"«{raw}» — не число, балл не сохранён.")
-                        has_errors = True
-                        continue
-                    if points < 0:
-                        messages.error(
-                            request,
-                            f"Балл за задачу {sub.problem.number} не может быть отрицательным.",
-                        )
-                        has_errors = True
-                        continue
-                    if sub.problem.max_score is not None and points > sub.problem.max_score:
-                        max_str = _format_points(sub.problem.max_score)
-                        messages.error(
-                            request,
-                            f"Балл {points:g} за задачу {sub.problem.number} превышает максимум ({max_str}).",
-                        )
-                        has_errors = True
-                        continue
-
-                    grade, _ = Grade.objects.get_or_create(submission=sub)
-                    grade.score = points
-                    grade.is_dash = False
-                    grade.reviewer = request.user
-                    grade.status = Grade.Status.GRADED
-                    grade.save()
-
-                    reg, _ = Registration.objects.get_or_create(
-                        user=sub.user, season=sub.problem.stage.season
-                    )
-                    Score.objects.update_or_create(
-                        registration=reg,
-                        problem=sub.problem,
-                        defaults={
-                            "points": points,
-                            "is_dash": False,
-                            "entered_by": request.user,
-                            "is_skipped": False,
-                        },
-                    )
-                    saved += 1
-        if saved > 0:
-            messages.success(request, f"Сохранено оценок: {saved}.")
-        elif not has_errors:
-            messages.info(request, "Нет изменений для сохранения.")
-        return redirect(request.get_full_path())
-
-    # Формируем строки для отображения
     rows = []
     todo_count = 0
-    for user in users_order:
-        user_subs = user_submissions[user]
+    for user_id, user in users_map.items():
+        user_subs = user_submissions[user_id]
         profile = getattr(user, "profile", None)
         full_name = profile.full_name if profile and profile.full_name else user.email
 
@@ -482,56 +490,172 @@ def review_list(request):
 
         if status_filter == "todo" and not has_todo:
             continue
-        elif status_filter == "graded" and has_todo:
+        if status_filter == "graded" and has_todo:
             continue
 
         cells = []
         row_total = Decimal("0")
-        for p in problems:
+        for p in displayed_problems:
             sub = user_subs.get(p.pk)
             grade = getattr(sub, "grade", None) if sub else None
             score = grade.score if grade and grade.score is not None else None
             if score is not None:
                 row_total += score
-
             score_str = _format_cell_score(score, is_dash=bool(grade and grade.is_dash))
-
             cells.append({
                 "problem": p,
                 "submission": sub,
-                "files": list(sub.files.all()) if sub else [],
                 "grade": grade,
                 "score_str": score_str,
-                "status": grade.status if grade else None,
+                "status": grade.status if grade else Grade.Status.NEW,
             })
-
-        total_str = _format_points(row_total)
 
         rows.append({
             "user": user,
             "full_name": full_name,
             "cells": cells,
-            "total": total_str,
+            "total": _format_points(row_total),
+            "comment": comments_map.get(user_id, ""),
         })
 
-    if status_filter == "todo":
-        filtered_subs = submissions_qs.filter(models.Q(grade__isnull=True) | ~models.Q(grade__status=Grade.Status.GRADED))
-    elif status_filter == "graded":
-        filtered_subs = submissions_qs.filter(grade__status=Grade.Status.GRADED)
-    else:
-        filtered_subs = submissions_qs
+    rows.sort(key=lambda r: (r["full_name"].lower(), r["user"].email.lower()))
 
-    return render(request, "contest/review_list.html", {
-        "season": season,
-        "stage": stage,
-        "problems": problems,
-        "selected_problem": problem_id,
+    return {
+        "all_problems": all_problems,
+        "displayed_problems": displayed_problems,
+        "selected_problem": selected_problem_id,
         "status": status_filter,
         "search_query": search_query,
         "rows": rows,
         "todo_count": todo_count,
-        "submissions": filtered_subs,
-    })
+        "submissions_qs": submissions_qs,
+        "users_map": users_map,
+    }
+
+
+def _apply_grade_value(user, sub, raw_score):
+    """Сохраняет или очищает Grade и синхронизирует Score. Возвращает (grade, error_msg)."""
+    grade = getattr(sub, "grade", None)
+    raw = str(raw_score if raw_score is not None else "").strip()
+
+    if raw == "":
+        def _clear():
+            if grade:
+                grade.score = None
+                grade.is_dash = False
+                grade.status = Grade.Status.NEW
+                grade.save()
+            Score.objects.filter(registration__user=sub.user, problem=sub.problem).delete()
+
+        _retry_on_db_lock(_clear)
+        return grade, None
+
+    if is_dash(raw):
+        points = Decimal("0")
+        dash_flag = True
+    else:
+        try:
+            points = Decimal(raw.replace(",", "."))
+        except InvalidOperation:
+            return grade, "Некорректное число."
+        if points < 0:
+            return grade, "Балл не может быть отрицательным."
+        if sub.problem.max_score is not None and points > sub.problem.max_score:
+            max_str = _format_points(sub.problem.max_score)
+            return grade, f"Балл не может превышать максимум за задачу ({max_str})."
+        dash_flag = False
+
+    def _save():
+        nonlocal grade
+        if not grade:
+            grade, _ = Grade.objects.get_or_create(submission=sub)
+        grade.score = points
+        grade.is_dash = dash_flag
+        grade.reviewer = user
+        grade.status = Grade.Status.GRADED
+        grade.save()
+
+        reg, _ = Registration.objects.get_or_create(
+            user=sub.user, season=sub.problem.stage.season
+        )
+        Score.objects.update_or_create(
+            registration=reg,
+            problem=sub.problem,
+            defaults={
+                "points": points,
+                "is_dash": dash_flag,
+                "entered_by": user,
+                "is_skipped": False,
+            },
+        )
+
+    _retry_on_db_lock(_save)
+    return grade, None
+
+
+def _save_all_online_scores(request, submissions_qs, stage=None, users_map=None):
+    """Fallback-сохранение всей матрицы оценок и комментариев без JavaScript."""
+    saved = 0
+    has_errors = False
+    for sub in submissions_qs:
+        raw = request.POST.get(f"score_{sub.pk}")
+        if raw is None:
+            continue
+        raw_stripped = raw.strip()
+        grade = getattr(sub, "grade", None)
+        if raw_stripped == "" and (not grade or (grade.score is None and not grade.is_dash)):
+            continue
+        _, error_msg = _apply_grade_value(request.user, sub, raw)
+        if error_msg:
+            messages.error(request, f"Задача {sub.problem.number}: {error_msg}")
+            has_errors = True
+        else:
+            saved += 1
+
+    if stage and users_map:
+        for user_id in users_map:
+            raw_comment = request.POST.get(f"comment_{user_id}")
+            if raw_comment is None:
+                continue
+            existing = OnlineStageComment.objects.filter(user_id=user_id, stage=stage).first()
+            if existing is None and raw_comment == "":
+                continue
+            if existing is not None and existing.comment == raw_comment:
+                continue
+            _retry_on_db_lock(
+                lambda uid=user_id, txt=raw_comment: OnlineStageComment.objects.update_or_create(
+                    user_id=uid,
+                    stage=stage,
+                    defaults={"comment": txt, "updated_by": request.user},
+                )
+            )
+            saved += 1
+
+    return saved, has_errors
+
+
+@login_required
+def online_grading_export(request):
+    """Выгрузка отфильтрованной ведомости дистанционного этапа в Excel (.xlsx)."""
+    _require_reviewer(request.user)
+    season = Season.objects.active()
+    stage = _online_stage(season)
+    if not stage:
+        raise Http404("Дистанционный тур не найден.")
+
+    ctx = _get_online_grading_context(request, season, stage)
+    content = generate_online_grading_excel(stage, ctx["rows"], ctx["displayed_problems"])
+
+    today_str = date.today().strftime("%Y-%m-%d")
+    filename = f"vedomost_online_tur_{today_str}.xlsx"
+    response = HttpResponse(
+        content,
+        content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    )
+    response["Content-Disposition"] = f'attachment; filename="{filename}"'
+    response["Cache-Control"] = "private, no-store"
+    response["X-Content-Type-Options"] = "nosniff"
+    return response
 
 
 @require_POST
@@ -541,7 +665,12 @@ def review_save_grade(request):
     _require_reviewer(request.user)
 
     if request.content_type == "application/json":
-        data = json.loads(request.body)
+        try:
+            data = json.loads(request.body)
+        except (TypeError, ValueError):
+            return JsonResponse({"error": "Некорректный JSON."}, status=400)
+        if not isinstance(data, dict):
+            return JsonResponse({"error": "Некорректный JSON."}, status=400)
     else:
         data = request.POST
 
@@ -553,90 +682,83 @@ def review_save_grade(request):
         Submission.objects.select_related("problem__stage__season", "user"),
         pk=submission_id,
     )
+    if not sub.problem.can_be_reviewed_by(request.user):
+        return JsonResponse({"error": "Нет доступа к проверке этой задачи."}, status=403)
 
-    raw_score = str(data.get("score") if data.get("score") is not None else "").strip()
-    grade = getattr(sub, "grade", None)
+    grade, error_msg = _apply_grade_value(request.user, sub, data.get("score"))
+    if error_msg:
+        resp = JsonResponse({"error": error_msg}, status=400)
+        resp["Cache-Control"] = "private, no-store"
+        return resp
 
-    if raw_score == "":
-        if grade:
-            grade.score = None
-            grade.is_dash = False
-            grade.status = Grade.Status.NEW
-            grade.save()
-        Score.objects.filter(registration__user=sub.user, problem=sub.problem).delete()
-    elif is_dash(raw_score):
-        points = Decimal("0")
-        if not grade:
-            grade = Grade(submission=sub)
-        grade.score = points
-        grade.is_dash = True
-        grade.reviewer = request.user
-        grade.status = Grade.Status.GRADED
-        grade.save()
-
-        reg, _ = Registration.objects.get_or_create(
-            user=sub.user, season=sub.problem.stage.season
-        )
-        Score.objects.update_or_create(
-            registration=reg,
-            problem=sub.problem,
-            defaults={
-                "points": points,
-                "is_dash": True,
-                "entered_by": request.user,
-                "is_skipped": False,
-            },
-        )
-    else:
-        try:
-            points = Decimal(raw_score.replace(",", "."))
-        except InvalidOperation:
-            return JsonResponse({"error": "Некорректное число."}, status=400)
-
-        if points < 0:
-            return JsonResponse({"error": "Балл не может быть отрицательным."}, status=400)
-
-        if sub.problem.max_score is not None and points > sub.problem.max_score:
-            max_str = _format_points(sub.problem.max_score)
-            return JsonResponse(
-                {"error": f"Балл не может превышать максимум за задачу ({max_str})."},
-                status=400,
-            )
-
-        if not grade:
-            grade = Grade(submission=sub)
-        grade.score = points
-        grade.is_dash = False
-        grade.reviewer = request.user
-        grade.status = Grade.Status.GRADED
-        grade.save()
-
-        reg, _ = Registration.objects.get_or_create(
-            user=sub.user, season=sub.problem.stage.season
-        )
-        Score.objects.update_or_create(
-            registration=reg,
-            problem=sub.problem,
-            defaults={
-                "points": points,
-                "is_dash": False,
-                "entered_by": request.user,
-                "is_skipped": False,
-            },
-        )
-
-    # Recalculate total for user in this stage
     stage_scores = Score.objects.filter(
         registration__user=sub.user, problem__stage=sub.problem.stage
     )
     total = sum((s.points for s in stage_scores if s.points is not None), Decimal("0"))
-    total_str = _format_points(total)
+    todo_count = (
+        Submission.objects.filter(
+            is_latest=True,
+            problem__stage=sub.problem.stage,
+            problem__status=Problem.Status.APPROVED,
+        )
+        .filter(models.Q(grade__isnull=True) | ~models.Q(grade__status=Grade.Status.GRADED))
+        .values("user_id")
+        .distinct()
+        .count()
+    )
 
-    return JsonResponse({
+    resp = JsonResponse({
         "status": "ok",
-        "total": total_str,
-        "grade_status": grade.status if grade else "new",
+        "submission_id": sub.pk,
+        "total": _format_points(total),
+        "grade_status": grade.status if grade else Grade.Status.NEW,
+        "todo_count": todo_count,
     })
+    resp["Cache-Control"] = "private, no-store"
+    return resp
+
+
+@require_POST
+@login_required
+def review_save_comment(request):
+    """AJAX-сохранение служебного комментария организаторов по участнику (не виден участнику)."""
+    _require_reviewer(request.user)
+
+    if request.content_type == "application/json":
+        try:
+            data = json.loads(request.body)
+        except (TypeError, ValueError):
+            return JsonResponse({"error": "Некорректный JSON."}, status=400)
+        if not isinstance(data, dict):
+            return JsonResponse({"error": "Некорректный JSON."}, status=400)
+    else:
+        data = request.POST
+
+    raw_user_id = data.get("user_id")
+    try:
+        user_id = int(raw_user_id)
+    except (TypeError, ValueError):
+        return JsonResponse({"error": "Некорректный user_id."}, status=400)
+
+    season = Season.objects.active()
+    stage = _online_stage(season)
+    if not stage:
+        return JsonResponse({"error": "Дистанционный тур не найден."}, status=404)
+
+    participant = get_object_or_404(User, pk=user_id)
+    comment_text = str(data.get("comment") if data.get("comment") is not None else "")
+
+    _retry_on_db_lock(
+        lambda: OnlineStageComment.objects.update_or_create(
+            user=participant,
+            stage=stage,
+            defaults={"comment": comment_text, "updated_by": request.user},
+        )
+    )
+
+    resp = JsonResponse({"status": "ok", "user_id": participant.pk, "comment": comment_text})
+    resp["Cache-Control"] = "private, no-store"
+    return resp
 
 
 @login_required
@@ -681,7 +803,7 @@ def review_detail(request, pk):
         # Возвращаем в очередь с теми же фильтрами, чтобы проверять подряд.
         return redirect(_safe_back(request, request.POST.get("back")))
 
-    return render(request, "contest/review_detail.html", {
+    response = render(request, "contest/review_detail.html", {
         "submission": submission, "form": form, "grade": grade,
         "back": _safe_back(request, request.GET.get("back")),
         "history": (Submission.objects
@@ -689,99 +811,38 @@ def review_detail(request, pk):
                     .exclude(pk=submission.pk)
                     .order_by("-created_at")),
     })
+    response["Cache-Control"] = "private, no-store"
+    return response
 
 
 def _safe_back(request, url):
-    """Адрес «вернуться в очередь» — только внутри сайта.
+    """Адрес «вернуться в очередь» — только вкладка проверки на нашем сайте.
 
     Он приходит в ссылке (?back=…), и подставить туда можно что угодно:
-    чужой сайт или javascript:. Всё, что не является адресом очереди
-    на нашем сайте, заменяем на саму очередь.
+    чужой сайт или javascript:. Всё, что не ведёт на /online/?tab=grading,
+    заменяем на саму вкладку проверки.
     """
-    fallback = reverse("contest:review_list")
-    if url and url.startswith(fallback) and url_has_allowed_host_and_scheme(
+    base = reverse("contest:problem_list")
+    fallback = f"{base}?tab=grading"
+    if not url or not url_has_allowed_host_and_scheme(
         url, allowed_hosts={request.get_host()}, require_https=request.is_secure()
     ):
-        return url
-    return fallback
+        return fallback
+    parsed = urlparse(url)
+    if parsed.path != base:
+        return fallback
+    params = parse_qs(parsed.query)
+    if params.get("tab") != ["grading"]:
+        return fallback
+    return url
 
 
 # --- Задачи: заводит организатор, одобряет администратор --------------------
 
 
 @login_required
-def problem_manage(request):
-    """Список задач текущего сезона и текущего онлайн-этапа: свои, расшаренные или все для админа."""
-    _require_reviewer(request.user)
-    season = Season.objects.active()
-    stage = _online_stage(season)
-    if season and stage:
-        problems_qs = (
-            Problem.objects.manageable_by(request.user)
-            .filter(stage__season=season, stage=stage)
-            .select_related("stage", "created_by")
-            .prefetch_related("reviewers", "reviewers__organizer_profile")
-            .annotate(submission_count=models.Count("submissions", filter=models.Q(submissions__is_latest=True)))
-        )
-        problems = sorted(problems_qs, key=lambda p: p.sort_key)
-    else:
-        problems = []
-    for p in problems:
-        p.can_edit = p.can_be_edited_by(request.user)
-    return render(request, "contest/problem_manage.html", {
-        "season": season,
-        "stage": stage,
-        "problems": problems,
-        "pending_count": sum(1 for p in problems if p.status == Problem.Status.PENDING),
-    })
-
-
-@login_required
-def problem_new(request):
-    """Завести задачу. Она появится у участников только после одобрения."""
-    _require_reviewer(request.user)
-    form = ProblemForm(request.POST or None, request.FILES or None, author=request.user)
-    if request.method == "POST" and form.is_valid():
-        problem = form.save(commit=False)
-        problem.created_by = request.user
-        # Черновик или сразу на одобрение — решает кнопка, которой отправили форму.
-        # Администратор может одобрить свою задачу сразу.
-        if request.user.is_admin and "approve" in request.POST:
-            problem.status = Problem.Status.APPROVED
-        elif "submit_for_review" in request.POST:
-            problem.status = Problem.Status.PENDING
-        else:
-            problem.status = Problem.Status.DRAFT
-        problem.save()
-        form.save_m2m()
-        new_attachments = form.save_attachments(problem)
-        if new_attachments:
-            messages.info(request, f"Прикреплено файлов: {len(new_attachments)}.")
-        messages.success(request, _status_message(problem))
-        return redirect("contest:problem_edit", pk=problem.pk)
-    return render(request, "contest/problem_form.html",
-                  {"form": form, "problem": None, "is_admin": request.user.is_admin})
-
-
-def _reviewer_candidates(problem):
-    """Список организаторов (кроме автора) для мгновенного назначения проверяющих."""
-    assigned_ids = set(problem.reviewers.values_list("pk", flat=True))
-    qs = (
-        User.objects.filter(role=User.Role.ORGANIZER)
-        .select_related("organizer_profile")
-        .order_by("organizer_profile__last_name", "organizer_profile__first_name", "email")
-    )
-    if problem.created_by_id:
-        qs = qs.exclude(pk=problem.created_by_id)
-    return [
-        {"user": u, "label": format_reviewer_label(u), "assigned": u.pk in assigned_ids}
-        for u in qs
-    ]
-
-
-@login_required
 def problem_edit(request, pk):
-    """Правка задачи и списка проверяющих автором или администратором.
+    """Правка задачи автором или администратором.
 
     Администратор здесь же одобряет задачу или возвращает её автору
     с комментарием — без похода в Django-админку.
@@ -790,7 +851,7 @@ def problem_edit(request, pk):
     problem = get_object_or_404(
         Problem.objects.editable_by(request.user).prefetch_related("attachments"), pk=pk
     )
-    form = ProblemForm(request.POST or None, request.FILES or None, instance=problem, include_reviewers=False)
+    form = ProblemForm(request.POST or None, request.FILES or None, instance=problem)
     is_admin = request.user.is_admin
 
     if request.method == "POST" and form.is_valid():
@@ -802,10 +863,8 @@ def problem_edit(request, pk):
         elif is_admin and "reject" in request.POST:
             if not comment:
                 messages.error(request, "Напишите автору, что исправить: без комментария отклонить нельзя.")
-                return render(request, "contest/problem_form.html", {
-                    "form": form, "problem": problem, "is_admin": is_admin,
-                    "reviewer_candidates": _reviewer_candidates(problem),
-                })
+                return render(request, "contest/problem_form.html",
+                              {"form": form, "problem": problem, "is_admin": is_admin})
             problem.status = Problem.Status.REJECTED
             problem.moderation_comment = comment
         elif "submit_for_review" in request.POST:
@@ -833,65 +892,8 @@ def problem_edit(request, pk):
         messages.success(request, _status_message(problem))
         return redirect("contest:problem_edit", pk=problem.pk)
 
-    return render(request, "contest/problem_form.html", {
-        "form": form, "problem": problem, "is_admin": is_admin,
-        "reviewer_candidates": _reviewer_candidates(problem),
-    })
-
-
-@require_POST
-@login_required
-def problem_toggle_reviewer(request, pk):
-    """AJAX-выдача или снятие доступа организатору к проверке задачи."""
-    _require_reviewer(request.user)
-    problem = get_object_or_404(Problem.objects.editable_by(request.user), pk=pk)
-
-    if request.content_type == "application/json":
-        try:
-            data = json.loads(request.body)
-        except (TypeError, ValueError):
-            return JsonResponse({"error": "Некорректный JSON."}, status=400)
-    else:
-        data = request.POST
-
-    raw_id = data.get("reviewer_id")
-    try:
-        reviewer_id = int(raw_id)
-    except (TypeError, ValueError):
-        return JsonResponse({"error": "Некорректный reviewer_id."}, status=400)
-
-    raw_assigned = data.get("assigned")
-    if isinstance(raw_assigned, bool):
-        assigned = raw_assigned
-    elif isinstance(raw_assigned, str):
-        val = raw_assigned.strip().lower()
-        if val in ("true", "1", "yes", "on"):
-            assigned = True
-        elif val in ("false", "0", "no", "off"):
-            assigned = False
-        else:
-            return JsonResponse({"error": "Некорректное значение assigned."}, status=400)
-    else:
-        return JsonResponse({"error": "Некорректное значение assigned."}, status=400)
-
-    if problem.created_by_id and reviewer_id == problem.created_by_id:
-        return JsonResponse({"error": "Автор задачи уже имеет к ней полный доступ."}, status=400)
-
-    reviewer = User.objects.filter(pk=reviewer_id, role=User.Role.ORGANIZER).first()
-    if reviewer is None:
-        return JsonResponse({"error": "Можно назначать только пользователей с ролью «Организатор»."}, status=400)
-
-    if assigned:
-        problem.reviewers.add(reviewer)
-    else:
-        problem.reviewers.remove(reviewer)
-
-    return JsonResponse({
-        "status": "ok",
-        "reviewer_id": reviewer.pk,
-        "assigned": assigned,
-        "count": problem.reviewers.count(),
-    })
+    return render(request, "contest/problem_form.html",
+                  {"form": form, "problem": problem, "is_admin": is_admin})
 
 
 @require_POST

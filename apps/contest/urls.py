@@ -10,19 +10,13 @@ urlpatterns = [
     path("problem/<int:pk>/submit/", views.submit, name="submit"),
     path("my/", views.my_submissions, name="my_submissions"),
     path("file/<int:pk>/", views.submission_file, name="submission_file"),
-    # Проверка решений организатором — прямо на сайте, без админки.
-    path("review/", views.review_list, name="review_list"),
+    # Проверка решений и выгрузка ведомости.
     path("review/save-grade/", views.review_save_grade, name="review_save_grade"),
+    path("review/save-comment/", views.review_save_comment, name="review_save_comment"),
     path("review/<int:pk>/", views.review_detail, name="review_detail"),
-    # Задачи: заводит организатор, одобряет администратор.
-    path("problems/manage/", views.problem_manage, name="problem_manage"),
-    path("problems/new/", views.problem_new, name="problem_new"),
+    path("export-grading/", views.online_grading_export, name="export_grading"),
+    # Редактирование задачи и удаление вложений.
     path("problems/<int:pk>/edit/", views.problem_edit, name="problem_edit"),
-    path(
-        "problems/<int:pk>/reviewers/toggle/",
-        views.problem_toggle_reviewer,
-        name="problem_toggle_reviewer",
-    ),
     path(
         "problems/<int:problem_pk>/attachments/<int:attachment_pk>/delete/",
         views.problem_attachment_delete,
