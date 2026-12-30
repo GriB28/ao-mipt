@@ -40,6 +40,7 @@ def generate_online_grading_excel(stage, rows, problems):
 
     header_font = Font(name="Calibri", size=11, bold=True)
     header_fill = PatternFill(start_color="F2F2F2", end_color="F2F2F2", fill_type="solid")
+    annulled_fill = PatternFill(start_color="FCE8E6", end_color="FCE8E6", fill_type="solid")
     center_align = Alignment(horizontal="center", vertical="center", wrap_text=True)
     left_align = Alignment(horizontal="left", vertical="center", wrap_text=True)
     bold_font = Font(name="Calibri", size=11, bold=True)
@@ -65,8 +66,11 @@ def generate_online_grading_excel(stage, rows, problems):
         ws.append(row_data)
 
         ws.cell(row=row_idx, column=1).alignment = Alignment(horizontal="left", vertical="center")
-        for p_idx in range(len(cells)):
-            ws.cell(row=row_idx, column=2 + p_idx).alignment = Alignment(horizontal="center", vertical="center")
+        for p_idx, c in enumerate(cells):
+            score_cell = ws.cell(row=row_idx, column=2 + p_idx)
+            score_cell.alignment = Alignment(horizontal="center", vertical="center")
+            if c.get("status") == "annulled":
+                score_cell.fill = annulled_fill
         total_cell = ws.cell(row=row_idx, column=2 + len(cells))
         total_cell.alignment = Alignment(horizontal="center", vertical="center")
         total_cell.font = bold_font
