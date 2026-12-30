@@ -11,7 +11,7 @@
 <p><a class="btn" href="{% url 'contest:problem_new' %}">Добавить задачу</a></p>
 
 <table class="table-stack">
-  <thead><tr><th>Задача</th><th>Этап</th><th>№</th><th>Статус</th><th>Автор</th><th></th></tr></thead>
+  <thead><tr><th>Задача</th><th>Этап</th><th>№</th><th>Статус</th><th>Автор</th><th>Проверяющие</th><th>Решения</th><th></th></tr></thead>
   <tbody>
   {% for p in problems %}
     <tr>
@@ -25,10 +25,22 @@
         {% if p.moderation_comment %}<p class="muted">{{ p.moderation_comment }}</p>{% endif %}
       </div></td>
       <td data-label="Автор" class="muted">{{ p.created_by|default:"—" }}</td>
-      <td><a href="{% url 'contest:problem_edit' p.pk %}">Изменить →</a></td>
+      <td data-label="Проверяющие" class="muted">
+        {% for r in p.reviewers.all %}{% if not forloop.first %}, {% endif %}{{ r }}{% empty %}—{% endfor %}
+      </td>
+      <td data-label="Решения">
+        <a href="{% url 'contest:review_list' %}?problem={{ p.pk }}">Проверить ({{ p.submission_count }})</a>
+      </td>
+      <td>
+        {% if p.can_edit %}
+          <a href="{% url 'contest:problem_edit' p.pk %}">Изменить →</a>
+        {% else %}
+          <span class="badge none">Только проверка</span>
+        {% endif %}
+      </td>
     </tr>
   {% empty %}
-    <tr><td colspan="6" class="muted">Задач пока нет.</td></tr>
+    <tr><td colspan="8" class="muted">Задач пока нет.</td></tr>
   {% endfor %}
   </tbody>
 </table>
