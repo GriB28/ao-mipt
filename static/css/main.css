@@ -1647,6 +1647,7 @@ pre { overflow-x: auto; }
 .badge-xs {
   font-size: 10px;
   padding: 2px 6px;
+  white-space: nowrap;
 }
 .online-grading-table .score-input.score-input-error,
 .online-comment-input.comment-input-error {
