@@ -1810,6 +1810,63 @@ class OnlineTabsAndExportTest(TestCase):
         self.assertNotContains(self.client.get(reverse("contest:my_submissions")), secret_note)
         self.assertNotContains(self.client.get(reverse("contest:problem_detail", args=[self.p1.pk])), secret_note)
 
+    def test_auto_graded_status_and_annulled_solution(self):
+        self.client.force_login(self.author)
+        detail_url = reverse("contest:review_detail", args=[self.sub1_1.pk])
+
+        # 1. Выставление балла при статусе «Не проверено» автоматически переводит в «Проверено».
+        resp = self.client.post(detail_url, {"score": "6", "comment": "", "status": Grade.Status.NEW})
+        self.assertEqual(resp.status_code, 302)
+        grade = Grade.objects.get(submission=self.sub1_1)
+        self.assertEqual(grade.status, Grade.Status.GRADED)
+        self.assertEqual(grade.score, Decimal("6"))
+
+        # 2. Галочка «Аннулировать решение» ставит статус «Аннулировано» и 0 баллов.
+        resp = self.client.post(
+            detail_url,
+            {"score": "999", "annulled": "on", "comment": "Списано", "status": Grade.Status.GRADED},
+        )
+        self.assertEqual(resp.status_code, 302)
+        grade.refresh_from_db()
+        self.assertEqual(grade.status, Grade.Status.ANNULLED)
+        self.assertEqual(grade.score, Decimal("0"))
+        self.assertFalse(grade.is_dash)
+        score = Score.objects.get(registration__user=self.kid1, problem=self.p1)
+        self.assertEqual(score.points, Decimal("0"))
+
+        # В таблице проверки показывается бейдж «аннулировано», красная заливка ячейки и работа не считается непроверенной.
+        grading_resp = self.client.get(f"{reverse('contest:problem_list')}?tab=grading")
+        self.assertContains(grading_resp, "аннулировано")
+        self.assertContains(grading_resp, "cell-annulled")
+        # У kid1 остаётся только sub1_2 непроверенной (1 участник, не 2).
+        self.assertEqual(grading_resp.context["todo_count"], 1)
+
+        # В Excel-ведомости аннулированная ячейка залита неярким красным (#FCE8E6).
+        import io
+        import openpyxl
+
+        export_resp = self.client.get(reverse("contest:export_grading"))
+        wb = openpyxl.load_workbook(io.BytesIO(export_resp.content))
+        ws = wb["Ведомость"]
+        annulled_fills = [
+            ws.cell(row=r, column=2).fill.start_color.rgb
+            for r in range(2, ws.max_row + 1)
+            if ws.cell(row=r, column=1).value == "Иванов Иван"
+        ]
+        self.assertTrue(any(rgb and rgb.endswith("FCE8E6") for rgb in annulled_fills))
+
+        # До публикации результатов участник видит «проверено», а не «аннулировано».
+        self.client.force_login(self.kid1)
+        self.assertNotContains(self.client.get(reverse("contest:my_submissions")), "аннулировано")
+        self.assertNotContains(self.client.get(reverse("contest:problem_detail", args=[self.p1.pk])), "аннулировано")
+
+        # После публикации результатов участник видит «аннулировано».
+        self.stage.results_published = True
+        self.stage.save(update_fields=["results_published"])
+        self.assertContains(self.client.get(reverse("contest:my_submissions")), "аннулировано")
+        self.assertContains(self.client.get(reverse("contest:problem_detail", args=[self.p1.pk])), "аннулировано")
+
+
 
 
 
