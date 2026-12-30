@@ -71,9 +71,10 @@ def problem_upload_path(instance, filename):
 
 
 def solution_upload_path(instance, filename):
+    clean_filename = Path(filename).name
     sub = instance.submission
     season = sub.problem.stage.season.slug
-    return f"solutions/{season}/problem-{sub.problem_id}/user-{sub.user_id}/{filename}"
+    return f"solutions/{season}/problem-{sub.problem_id}/user-{sub.user_id}/{secrets.token_urlsafe(12)}/{clean_filename}"
 
 
 class ProblemQuerySet(models.QuerySet):
