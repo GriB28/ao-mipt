@@ -114,6 +114,7 @@ def _problem_page(request, problem, form=None):
                     .order_by("-created_at"))
     attempts = list(attempts)
 
+    can_edit = user.is_authenticated and problem.can_be_edited_by(user)
     can_review = user.is_authenticated and problem.can_be_reviewed_by(user)
     return render(request, "contest/problem_detail.html", {
         "problem": problem, "form": form or SubmissionForm(),
@@ -121,7 +122,7 @@ def _problem_page(request, problem, form=None):
         # показываем свёрнутыми, чтобы участник видел всю историю.
         "last_submission": attempts[0] if attempts else None,
         "earlier_submissions": attempts[1:],
-        "can_edit": can_review,
+        "can_edit": can_edit,
         "can_review": can_review,
         "submission_count": (Submission.objects.filter(problem=problem, is_latest=True).count()
                              if can_review else 0),
