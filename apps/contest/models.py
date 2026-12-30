@@ -394,6 +394,7 @@ class Grade(TimeStampedModel):
         NEW = "new", "Не проверено"
         IN_REVIEW = "in_review", "Проверяется"
         GRADED = "graded", "Проверено"
+        ANNULLED = "annulled", "Аннулировано"
 
     submission = models.OneToOneField(Submission, on_delete=models.CASCADE,
                                       related_name="grade", verbose_name="решение")
