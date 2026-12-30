@@ -56,7 +56,7 @@
     <p class="organizer-bar-title">Организатору</p>
     <ul>
       {% if can_edit %}<li><a href="{% url 'contest:problem_edit' problem.pk %}">Редактировать задачу</a></li>{% endif %}
-      {% if can_review %}<li><a href="{% url 'contest:review_list' %}?problem={{ problem.pk }}">Проверить решения ({{ submission_count }})</a></li>{% endif %}
+      {% if can_review %}<li><a href="{% url 'contest:problem_list' %}?tab=grading&problem={{ problem.pk }}">Проверить решения ({{ submission_count }})</a></li>{% endif %}
       {% if not can_edit and not can_review %}<li class="muted">Вы не назначены проверяющим по этой задаче.</li>{% endif %}
     </ul>
   </aside>

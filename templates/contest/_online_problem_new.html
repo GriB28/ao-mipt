@@ -1,0 +1,31 @@
+{% comment %}
+Вкладка «Добавить задачу» на странице /online/?tab=new.
+{% endcomment %}
+<div class="note">
+  <p><strong>Формулы.</strong> Пишите в долларах: <code>$v_0 = \sqrt{2gh}$</code> внутри строки,
+  <code>$$ ... $$</code> — отдельной строкой по центру. Это обычный LaTeX.</p>
+  <p><strong>Файлы к задаче.</strong> Прикладывайте любые файлы любого формата и в любом количестве (рисунки, схемы, графики, данные csv/txt, таблицы, код, архивы). Их можно выбрать сразу несколько.</p>
+  <p><strong>Когда участники увидят задачу.</strong> Все задачи этапа открываются
+  одновременно в момент его начала — после одобрения администратором.</p>
+  <p><strong>Баллы.</strong> Максимум за задачу участникам не показывается. Если задан — форма оценки
+  не позволит проверяющему поставить балл больше максимума.</p>
+</div>
+
+<form method="post" action="{% url 'contest:problem_list' %}?tab=new" enctype="multipart/form-data" class="form-wide">
+  {% csrf_token %}
+  {% include "contest/_problem_form_fields.html" %}
+  {% if is_admin %}
+    <fieldset class="moderation">
+      <legend>Решение администратора</legend>
+      <p class="actions">
+        <button class="btn" type="submit" name="approve">Сохранить и одобрить</button>
+        <button class="btn btn-secondary" type="submit" name="save_draft">Сохранить черновик</button>
+      </p>
+    </fieldset>
+  {% else %}
+    <p class="actions">
+      <button class="btn btn-secondary" type="submit" name="save_draft">Сохранить черновик</button>
+      <button class="btn" type="submit" name="submit_for_review">Отправить на одобрение</button>
+    </p>
+  {% endif %}
+</form>

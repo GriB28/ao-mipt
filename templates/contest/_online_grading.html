@@ -1,0 +1,391 @@
+{% comment %}
+Единая ведомость проверки дистанционного этапа (аналог очной таблицы).
+Вложения показываются только на странице конкретного решения (review_detail).
+{% endcomment %}
+
+<form method="get" class="filter-bar grading-filter-bar" style="margin-bottom: var(--space-4);">
+  <input type="hidden" name="tab" value="grading">
+  <label>
+    Задача
+    <select name="problem" onchange="this.form.submit()">
+      <option value="">Все задачи</option>
+      {% for p in all_problems %}
+        <option value="{{ p.pk }}" {% if selected_problem == p.pk|stringformat:"s" %}selected{% endif %}>
+          {{ p.number }}. {{ p.title }}
+        </option>
+      {% endfor %}
+    </select>
+  </label>
+  <label>
+    Статус
+    <select name="status" onchange="this.form.submit()">
+      <option value="all" {% if status == "all" %}selected{% endif %}>Все</option>
+      <option value="todo" {% if status == "todo" %}selected{% endif %}>Есть непроверенные</option>
+      <option value="graded" {% if status == "graded" %}selected{% endif %}>Все проверены</option>
+    </select>
+  </label>
+  <div class="filter-search-group">
+    <label for="online-grading-search-q">Поиск</label>
+    <div class="filter-search-row">
+      <input id="online-grading-search-q" type="search" name="q" value="{{ search_query }}" placeholder="ФИО, email...">
+      <button class="btn btn-small" type="submit">Найти</button>
+      {% if search_query or selected_problem or status != "all" %}
+        <a href="{% url 'contest:problem_list' %}?tab=grading" class="btn btn-small btn-secondary">Сбросить</a>
+      {% endif %}
+    </div>
+  </div>
+</form>
+
+<div class="grading-actions-bar" style="display: flex; justify-content: space-between; align-items: center; margin-bottom: var(--space-3); flex-wrap: wrap; gap: var(--space-3);">
+  <div>
+    <strong>Участников: {{ rows|length }}</strong>
+    <span class="muted"> · Не проверено: <span id="online-todo-count">{{ todo_count }}</span></span>
+    {% if not all_problems %}<span class="badge warn">Нет одобренных задач этапа</span>{% endif %}
+  </div>
+  <div style="display: flex; align-items: center; gap: var(--space-3);">
+    <span id="online-save-indicator" class="save-toast" aria-live="polite"></span>
+    <a href="{% url 'contest:export_grading' %}?problem={{ selected_problem|urlencode }}&status={{ status|urlencode }}&q={{ search_query|urlencode }}"
+       class="btn btn-small btn-secondary">
+      Выгрузить в Excel
+    </a>
+  </div>
+</div>
+
+<form method="post" id="online-grading-form">
+  {% csrf_token %}
+  <div class="table-scroll">
+    <table class="score-table grading-matrix-table online-grading-table">
+      <thead>
+        <tr>
+          <th>ФИО участника</th>
+          {% for p in displayed_problems %}
+            <th class="cell-problem-header" title="{{ p.title }}{% if p.max_score_plain %} (макс: {{ p.max_score_plain }}){% endif %}">
+              <a href="{{ p.get_absolute_url }}" target="_blank" rel="noopener">{{ p.number }}</a>
+              {% if p.max_score_plain %}
+                <br><small class="muted" style="font-weight: normal; font-size: 11px;">макс: {{ p.max_score_plain }}</small>
+              {% endif %}
+            </th>
+          {% endfor %}
+          <th>Сумма</th>
+          <th>Комментарий</th>
+        </tr>
+      </thead>
+      <tbody>
+      {% for row in rows %}
+        <tr id="online-row-{{ row.user.pk }}" data-user-id="{{ row.user.pk }}">
+          <td class="cell-participant">
+            <strong>{{ row.full_name }}</strong>
+            <br><small class="muted">{{ row.user.email }}</small>
+          </td>
+          {% for cell in row.cells %}
+            <td class="cell-online-task">
+              {% if cell.submission %}
+                <div class="online-cell-wrap" id="sub-cell-{{ cell.submission.pk }}">
+                  <input type="text" inputmode="decimal"
+                         name="score_{{ cell.submission.pk }}"
+                         value="{{ cell.score_str }}"
+                         class="score-input online-score-input"
+                         data-sub-id="{{ cell.submission.pk }}"
+                         data-user-id="{{ row.user.pk }}"
+                         data-max="{{ cell.problem.max_score_plain }}"
+                         {% if cell.problem.max_score_plain %}title="Максимум: {{ cell.problem.max_score_plain }}"{% endif %}
+                         size="3">
+                  <a href="{% url 'contest:review_detail' cell.submission.pk %}?back={{ request.get_full_path|urlencode }}"
+                     class="online-review-link"
+                     title="Открыть решение и файлы">Решение</a>
+                  <div class="online-status-line">
+                    {% if cell.submission.is_late %}<span class="badge warn badge-xs">позже</span>{% endif %}
+                    {% if cell.status == 'graded' %}
+                      <span class="badge ok badge-xs js-status-badge" data-sub-id="{{ cell.submission.pk }}">проверено</span>
+                    {% else %}
+                      <span class="badge none badge-xs js-status-badge" data-sub-id="{{ cell.submission.pk }}">не проверено</span>
+                    {% endif %}
+                  </div>
+                </div>
+              {% else %}
+                <span class="muted">—</span>
+              {% endif %}
+            </td>
+          {% endfor %}
+          <td>
+            <strong class="total-score" id="online-total-{{ row.user.pk }}">{{ row.total }}</strong>
+          </td>
+          <td class="cell-comment">
+            <textarea name="comment_{{ row.user.pk }}"
+                      class="comment-input online-comment-input"
+                      data-user-id="{{ row.user.pk }}"
+                      placeholder="Комментарий..."
+                      rows="1">{{ row.comment }}</textarea>
+          </td>
+        </tr>
+      {% empty %}
+        <tr>
+          <td colspan="{{ displayed_problems|length|add:3 }}" class="muted" style="text-align: center; padding: var(--space-6);">
+            Решений не найдено.
+          </td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  <noscript>
+    <p class="actions" style="margin-top: var(--space-4);">
+      <button class="btn" type="submit">Сохранить изменения</button>
+    </p>
+  </noscript>
+</form>
+
+<script>
+(function() {
+  const saveUrl = "{% url 'contest:review_save_grade' %}";
+  const saveCommentUrl = "{% url 'contest:review_save_comment' %}";
+  const indicator = document.getElementById("online-save-indicator");
+  const todoElem = document.getElementById("online-todo-count");
+
+  const CANONICAL_DASH = "–";
+  const DASH_REGEX = /^[\-\u2010-\u2015\u2212\uFE58\uFE63\uFF0D]+$/;
+  function isDash(str) {
+    const s = (str || "").trim();
+    return Boolean(s) && DASH_REGEX.test(s);
+  }
+
+  function getCsrfToken() {
+    const input = document.querySelector('input[name="csrfmiddlewaretoken"]');
+    if (input) return input.value;
+    const match = document.cookie.match(/csrftoken=([^;]+)/);
+    return match ? match[1] : "";
+  }
+
+  let indicatorTimer = null;
+  let hideVisibilityTimer = null;
+
+  function updateIndicatorPosition() {
+    if (!indicator) return;
+    const header = document.querySelector(".site-header");
+    const headerBottom = header ? header.getBoundingClientRect().bottom : 0;
+    const topPos = Math.max(16, Math.round(headerBottom + 12));
+    indicator.style.top = topPos + "px";
+  }
+
+  window.addEventListener("scroll", updateIndicatorPosition, { passive: true });
+  window.addEventListener("resize", updateIndicatorPosition, { passive: true });
+  updateIndicatorPosition();
+
+  function showIndicator(msg, isError) {
+    if (!indicator) return;
+    if (indicatorTimer) clearTimeout(indicatorTimer);
+    if (hideVisibilityTimer) clearTimeout(hideVisibilityTimer);
+    updateIndicatorPosition();
+    indicator.textContent = msg;
+    indicator.style.color = isError ? "var(--color-danger-500, #b3261e)" : "var(--color-success-500, #1c7a49)";
+    indicator.style.borderColor = isError ? "rgba(179, 38, 30, 0.4)" : "rgba(28, 122, 73, 0.3)";
+    indicator.style.visibility = "visible";
+    indicator.style.opacity = "1";
+    indicator.style.transform = "translateY(0)";
+    indicatorTimer = setTimeout(function() {
+      indicator.style.opacity = "0";
+      indicator.style.transform = "translateY(-6px)";
+      hideVisibilityTimer = setTimeout(function() {
+        if (indicator.style.opacity === "0") {
+          indicator.style.visibility = "hidden";
+        }
+      }, 300);
+    }, isError ? 4000 : 2500);
+  }
+
+  function recalculateUserTotal(userId) {
+    const row = document.getElementById("online-row-" + userId);
+    if (!row) return;
+    let sum = 0;
+    row.querySelectorAll(".online-score-input").forEach(function(inp) {
+      const v = inp.value.trim();
+      if (isDash(v)) return;
+      const val = parseFloat(v.replace(",", "."));
+      if (!isNaN(val)) sum += val;
+    });
+    const totalElem = document.getElementById("online-total-" + userId);
+    if (totalElem) {
+      totalElem.textContent = Number.isInteger(sum) ? sum : sum.toFixed(2).replace(/\.?0+$/, "");
+    }
+  }
+
+  function updateStatusBadge(subId, gradeStatus) {
+    const badge = document.querySelector('.js-status-badge[data-sub-id="' + subId + '"]');
+    if (!badge) return;
+    if (gradeStatus === "graded") {
+      badge.classList.remove("none");
+      badge.classList.add("ok");
+      badge.textContent = "проверено";
+    } else {
+      badge.classList.remove("ok");
+      badge.classList.add("none");
+      badge.textContent = "не проверено";
+    }
+  }
+
+  const ajaxQueue = [];
+  let isSending = false;
+
+  function processQueue() {
+    if (isSending || ajaxQueue.length === 0) return;
+    const task = ajaxQueue.shift();
+    isSending = true;
+
+    fetch(task.url || saveUrl, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-CSRFToken": getCsrfToken(),
+        "X-Requested-With": "XMLHttpRequest"
+      },
+      body: JSON.stringify(task.payload)
+    })
+    .then(function(res) {
+      return res.json().catch(function() { return {}; }).then(function(data) {
+        if (!res.ok) {
+          throw new Error(data.error || ("Ошибка " + res.status));
+        }
+        return data;
+      });
+    })
+    .then(function(data) {
+      if (task.onSuccess) task.onSuccess(data);
+      showIndicator("✓ Сохранено", false);
+    })
+    .catch(function(err) {
+      showIndicator(err.message || "Ошибка сохранения", true);
+      if (task.onError) task.onError(err.message);
+    })
+    .finally(function() {
+      isSending = false;
+      processQueue();
+    });
+  }
+
+  function sendAjax(url, payload, onSuccess, onError) {
+    ajaxQueue.push({ url: url, payload: payload, onSuccess: onSuccess, onError: onError });
+    processQueue();
+  }
+
+  document.querySelectorAll(".online-score-input").forEach(function(inp) {
+    let prevValue = inp.value;
+
+    inp.addEventListener("focus", function() {
+      inp.classList.remove("score-input-error");
+    });
+
+    inp.addEventListener("input", function() {
+      inp.classList.remove("score-input-error");
+      recalculateUserTotal(this.dataset.userId);
+    });
+
+    function handleSave() {
+      const rawVal = inp.value.trim();
+      const maxScoreStr = inp.dataset.max;
+      const maxScore = maxScoreStr ? parseFloat(maxScoreStr) : null;
+      const userId = inp.dataset.userId;
+      const subId = inp.dataset.subId;
+
+      if (rawVal !== "") {
+        if (isDash(rawVal)) {
+          inp.value = CANONICAL_DASH;
+        } else {
+          const num = parseFloat(rawVal.replace(",", "."));
+          if (isNaN(num)) {
+            showIndicator("Некорректное число", true);
+            inp.classList.add("score-input-error");
+            inp.value = prevValue;
+            recalculateUserTotal(userId);
+            return;
+          }
+          if (num < 0) {
+            showIndicator("Балл не может быть меньше 0", true);
+            inp.classList.add("score-input-error");
+            inp.value = prevValue;
+            recalculateUserTotal(userId);
+            return;
+          }
+          if (maxScore !== null && !isNaN(maxScore) && num > maxScore) {
+            showIndicator("Балл (" + num + ") превышает максимум (" + maxScoreStr + ")", true);
+            inp.classList.add("score-input-error");
+            inp.value = prevValue;
+            recalculateUserTotal(userId);
+            return;
+          }
+        }
+      }
+
+      if (inp.value === prevValue) return;
+
+      const oldValue = prevValue;
+      const valueToSave = inp.value;
+      prevValue = valueToSave;
+      inp.classList.remove("score-input-error");
+
+      sendAjax(
+        saveUrl,
+        { submission_id: subId, score: valueToSave },
+        function(data) {
+          updateStatusBadge(subId, data.grade_status);
+          if (todoElem && data.todo_count !== undefined) {
+            todoElem.textContent = data.todo_count;
+          }
+          recalculateUserTotal(userId);
+        },
+        function() {
+          prevValue = oldValue;
+          inp.classList.add("score-input-error");
+          inp.value = prevValue;
+          recalculateUserTotal(userId);
+        }
+      );
+    }
+
+    inp.addEventListener("change", handleSave);
+    inp.addEventListener("blur", handleSave);
+  });
+
+  // Автосохранение служебных комментариев организаторов (не видны участнику)
+  document.querySelectorAll(".online-comment-input").forEach(function(textarea) {
+    let prevValue = textarea.value;
+    let debounceTimer = null;
+
+    textarea.addEventListener("focus", function() {
+      textarea.classList.remove("comment-input-error");
+    });
+
+    function saveComment() {
+      if (debounceTimer) {
+        clearTimeout(debounceTimer);
+        debounceTimer = null;
+      }
+      const currentValue = textarea.value;
+      if (currentValue === prevValue) return;
+
+      const oldValue = prevValue;
+      prevValue = currentValue;
+      textarea.classList.remove("comment-input-error");
+
+      const userId = textarea.dataset.userId;
+      sendAjax(
+        saveCommentUrl,
+        { user_id: userId, comment: currentValue },
+        null,
+        function() {
+          prevValue = oldValue;
+          textarea.classList.add("comment-input-error");
+        }
+      );
+    }
+
+    textarea.addEventListener("input", function() {
+      textarea.classList.remove("comment-input-error");
+      if (debounceTimer) clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(saveComment, 800);
+    });
+
+    textarea.addEventListener("change", saveComment);
+    textarea.addEventListener("blur", saveComment);
+  });
+})();
+</script>

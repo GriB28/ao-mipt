@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 {% load static %}
-{% block title %}Дистанционный тур{% endblock %}
+{% block title %}Дистанционный тур{% if tab == 'manage' %} — Мои задачи{% elif tab == 'new' %} — Добавить задачу{% elif tab == 'grading' %} — Проверка задач{% endif %}{% endblock %}
 {% block content %}
 <div class="page-head">
   <div>
@@ -8,89 +8,112 @@
   </div>
 </div>
 
-{% include "contest/_organizer_bar.html" %}
-{% if stage %}
-  <h2>{{ stage.title }}</h2>
-  {% if stage.is_upcoming %}
-    <p class="lead">Этап начнётся <strong>{{ stage.starts_at|date:"j E" }}</strong>.
-      Задачи появятся здесь в этот день, решения принимаются до
-      {{ stage.ends_at|date:"j E Y" }} включительно.</p>
-    {% if not user.is_authenticated %}
-      <p><a class="btn" href="{% url 'accounts:signup' %}">Зарегистрироваться заранее</a></p>
+{% if user.is_manager %}
+  <nav class="sub-tabs-nav" aria-label="Разделы дистанционного тура">
+    <a href="{% url 'contest:problem_list' %}?tab=tasks" class="sub-tab-link {% if tab == 'tasks' or not tab %}active{% endif %}">Задачи</a>
+    <a href="{% url 'contest:problem_list' %}?tab=manage" class="sub-tab-link {% if tab == 'manage' %}active{% endif %}">Мои задачи</a>
+    <a href="{% url 'contest:problem_list' %}?tab=new" class="sub-tab-link {% if tab == 'new' %}active{% endif %}">Добавить задачу</a>
+    <a href="{% url 'contest:problem_list' %}?tab=grading" class="sub-tab-link {% if tab == 'grading' %}active{% endif %}">Проверка задач</a>
+  </nav>
+{% endif %}
+
+{% if user.is_manager and tab == "manage" %}
+  {% include "contest/_online_manage.html" %}
+{% elif user.is_manager and tab == "new" %}
+  {% include "contest/_online_problem_new.html" %}
+{% elif user.is_manager and tab == "grading" %}
+  {% include "contest/_online_grading.html" %}
+{% else %}
+  {% if stage %}
+    <h2>{{ stage.title }}</h2>
+    {% if stage.is_upcoming %}
+      <p class="lead">Этап начнётся <strong>{{ stage.starts_at|date:"j E" }}</strong>.
+        Задачи появятся здесь в этот день, решения принимаются до
+        {{ stage.ends_at|date:"j E Y" }} включительно.</p>
+      {% if not user.is_authenticated %}
+        <p><a class="btn" href="{% url 'accounts:signup' %}">Зарегистрироваться заранее</a></p>
+      {% endif %}
+    {% else %}
+      <p class="lead">Приём решений до {{ stage.ends_at|date:"d.m.Y H:i" }} (МСК).</p>
+      <p>Обращаем Ваше внимание, что <b>решения задач от нейросетей запрещены</b> и будут оценены <b>нулём баллов</b>
+        (пункт 5.4 <a href="{% url 'content:page' 'regulations' %}">Регламента о проведении Олимпиады</a>).</p>
+      <br>
+    {% endif %}
+    {% if offline_twin %}
+      <p class="note">
+        Первый отборочный этап идёт в двух форматах: здесь дистанционно и очно
+        на площадке ({{ offline_twin.starts_at|date:"d.m" }}–{{ offline_twin.ends_at|date:"d.m.Y" }}).
+        Можно участвовать в обоих — засчитается лучший результат.
+        <a href="{% url 'venues:map' %}">Посмотреть площадки →</a>
+      </p>
+    {% endif %}
+    {% if not stage.is_open and not stage.is_upcoming %}
+      <p class="badge warn">Приём решений закрыт</p>
+      <p class="muted">Этап шёл с {{ stage.starts_at|date:"d.m.Y" }} по {{ stage.ends_at|date:"d.m.Y" }}.</p>
+    {% endif %}
+
+    {% if stage.platform_url %}
+      {% comment %}
+        Этап с прокторингом проходит не у нас: задачи и приём работ —
+        на платформе МФТИ, здесь только анонс и ссылка.
+      {% endcomment %}
+      <p class="note">
+        Этот тур проходит на платформе МФТИ, а не на этом сайте.
+        <a class="btn btn-small" href="{{ stage.platform_url }}" rel="noopener">
+          Перейти на {{ stage.platform_url|cut:"https://" }}</a>
+      </p>
+    {% endif %}
+
+    {% if not user.is_authenticated and not stage.platform_url %}
+      {% comment %}Задачи — только зарегистрированным участникам.{% endcomment %}
+      <div class="note">
+        <p>Задачи видны зарегистрированным участникам.</p>
+        <p><a class="btn btn-small" href="{% url 'accounts:signup' %}">Зарегистрироваться</a>
+          <a class="btn btn-small btn-secondary" href="{% url 'accounts:login' %}?next={{ request.path }}">Войти</a></p>
+      </div>
+    {% elif not stage.platform_url and not stage.is_upcoming %}
+    <table class="table-fit">
+      <thead><tr><th>№</th><th>Задача</th>{% if not user.is_manager %}<th>Моё решение</th>{% endif %}</tr></thead>
+      <tbody>
+      {% for problem in problems %}
+        <tr>
+          <td>{{ problem.number }}</td>
+          <td><a href="{% url 'contest:problem_detail' problem.pk %}">{{ problem.title }}</a></td>
+          {% if not user.is_manager %}
+          <td>
+            {% if problem.my_submission %}
+              <a class="badge ok" href="{% url 'contest:problem_detail' problem.pk %}#my-solution"
+                 title="Открыть последнюю версию">сдано {{ problem.my_submission.created_at|date:"d.m H:i" }}</a>
+            {% else %}
+              <span class="badge none">не сдано</span>
+            {% endif %}
+          </td>
+          {% endif %}
+        </tr>
+      {% empty %}
+        <tr><td colspan="3" class="muted"><span class="cell-mascot"><img src="{% static 'img/mascot/face-kowalski.svg' %}" alt="" width="40" height="40">Задачи появятся после начала этапа.</span></td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
     {% endif %}
   {% else %}
-    <p class="lead">Приём решений до {{ stage.ends_at|date:"d.m.Y H:i" }} (МСК).</p>
-    <p>Обращаем Ваше внимание, что <b>решения задач от нейросетей запрещены</b> и будут оценены <b>нулём баллов</b>
-      (пункт 5.4 <a href="{% url 'content:page' 'regulations' %}">Регламента о проведении Олимпиады</a>).</p>
-    <br>
+    <p class="lead">Дистанционный тур ещё не объявлен.</p>
   {% endif %}
-  {% if offline_twin %}
-    <p class="note">
-      Первый отборочный этап идёт в двух форматах: здесь дистанционно и очно
-      на площадке ({{ offline_twin.starts_at|date:"d.m" }}–{{ offline_twin.ends_at|date:"d.m.Y" }}).
-      Можно участвовать в обоих — засчитается лучший результат.
-      <a href="{% url 'venues:map' %}">Посмотреть площадки →</a>
+
+  {% if practice and not user.is_manager %}
+    <h2>Проверить, что всё работает</h2>
+    <p class="muted prose">
+      Тренировочная задача открыта всегда и на результаты не влияет.
+      Загрузите в неё любой файл, чтобы убедиться, что решение доходит.
     </p>
+    <p><a class="btn btn-small" href="{% url 'contest:problem_detail' practice.pk %}">{{ practice.title }} →</a></p>
   {% endif %}
-  {% if not stage.is_open and not stage.is_upcoming %}
-    <p class="badge warn">Приём решений закрыт</p>
-    <p class="muted">Этап шёл с {{ stage.starts_at|date:"d.m.Y" }} по {{ stage.ends_at|date:"d.m.Y" }}.</p>
-  {% endif %}
-
-  {% if stage.platform_url %}
-    {% comment %}
-      Этап с прокторингом проходит не у нас: задачи и приём работ —
-      на платформе МФТИ, здесь только анонс и ссылка.
-    {% endcomment %}
-    <p class="note">
-      Этот тур проходит на платформе МФТИ, а не на этом сайте.
-      <a class="btn btn-small" href="{{ stage.platform_url }}" rel="noopener">
-        Перейти на {{ stage.platform_url|cut:"https://" }}</a>
-    </p>
-  {% endif %}
-
-  {% if not user.is_authenticated and not stage.platform_url %}
-    {% comment %}Задачи — только зарегистрированным участникам.{% endcomment %}
-    <div class="note">
-      <p>Задачи видны зарегистрированным участникам.</p>
-      <p><a class="btn btn-small" href="{% url 'accounts:signup' %}">Зарегистрироваться</a>
-        <a class="btn btn-small btn-secondary" href="{% url 'accounts:login' %}?next={{ request.path }}">Войти</a></p>
-    </div>
-  {% elif not stage.platform_url and not stage.is_upcoming %}
-  <table class="table-fit">
-    <thead><tr><th>№</th><th>Задача</th>{% if not user.is_manager %}<th>Моё решение</th>{% endif %}</tr></thead>
-    <tbody>
-    {% for problem in problems %}
-      <tr>
-        <td>{{ problem.number }}</td>
-        <td><a href="{% url 'contest:problem_detail' problem.pk %}">{{ problem.title }}</a></td>
-        {% if not user.is_manager %}
-        <td>
-          {% if problem.my_submission %}
-            <a class="badge ok" href="{% url 'contest:problem_detail' problem.pk %}#my-solution"
-               title="Открыть последнюю версию">сдано {{ problem.my_submission.created_at|date:"d.m H:i" }}</a>
-          {% else %}
-            <span class="badge none">не сдано</span>
-          {% endif %}
-        </td>
-        {% endif %}
-      </tr>
-    {% empty %}
-      <tr><td colspan="3" class="muted"><span class="cell-mascot"><img src="{% static 'img/mascot/face-kowalski.svg' %}" alt="" width="40" height="40">Задачи появятся после начала этапа.</span></td></tr>
-    {% endfor %}
-    </tbody>
-  </table>
-  {% endif %}
-{% else %}
-  <p class="lead">Дистанционный тур ещё не объявлен.</p>
 {% endif %}
+{% endblock %}
 
-{% if practice and not user.is_manager %}
-  <h2>Проверить, что всё работает</h2>
-  <p class="muted prose">
-    Тренировочная задача открыта всегда и на результаты не влияет.
-    Загрузите в неё любой файл, чтобы убедиться, что решение доходит.
-  </p>
-  <p><a class="btn btn-small" href="{% url 'contest:problem_detail' practice.pk %}">{{ practice.title }} →</a></p>
-{% endif %}
+{% block scripts %}
+  {% if user.is_manager and tab == "new" %}
+    {% include "_katex.html" %}
+    {% include "contest/_problem_form_scripts.html" %}
+  {% endif %}
 {% endblock %}

@@ -1,0 +1,81 @@
+{% comment %}
+Скрипт вкладок редактора и предпросмотра LaTeX для формы задачи.
+{% endcomment %}
+<script>
+  (function () {
+    const editBtn = document.getElementById("tab-btn-edit");
+    const previewBtn = document.getElementById("tab-btn-preview");
+    const editPane = document.getElementById("tab-pane-edit");
+    const previewPane = document.getElementById("tab-pane-preview");
+    const previewContent = document.getElementById("statement-preview-content");
+    const textarea = document.getElementById("id_statement_html");
+
+    if (!editBtn || !previewBtn || !editPane || !previewPane || !textarea || !previewContent) {
+      return;
+    }
+
+    function escapeHtml(str) {
+      return str
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#039;");
+    }
+
+    function updatePreview() {
+      const raw = textarea.value.trim();
+      if (!raw) {
+        previewContent.innerHTML = '<p class="muted"><em>Условие пока не введено...</em></p>';
+        return;
+      }
+
+      const hasHtmlTags = /<\/?[a-z][\s\S]*>/i.test(raw);
+      if (hasHtmlTags) {
+        previewContent.innerHTML = raw;
+      } else {
+        const paragraphs = raw.split(/\n\s*\n/);
+        previewContent.innerHTML = paragraphs
+          .map(function (p) {
+            return "<p>" + escapeHtml(p).replace(/\n/g, "<br>") + "</p>";
+          })
+          .join("");
+      }
+
+      if (window.renderMathInElement) {
+        renderMathInElement(previewContent, {
+          delimiters: [
+            { left: "$$", right: "$$", display: true },
+            { left: "$", right: "$", display: false },
+            { left: "\\[", right: "\\]", display: true },
+            { left: "\\(", right: "\\)", display: false },
+          ],
+          throwOnError: false,
+        });
+      }
+    }
+
+    function switchTab(target) {
+      if (target === "preview") {
+        editBtn.classList.remove("active");
+        editBtn.setAttribute("aria-selected", "false");
+        previewBtn.classList.add("active");
+        previewBtn.setAttribute("aria-selected", "true");
+        editPane.hidden = true;
+        previewPane.hidden = false;
+        updatePreview();
+      } else {
+        previewBtn.classList.remove("active");
+        previewBtn.setAttribute("aria-selected", "false");
+        editBtn.classList.add("active");
+        editBtn.setAttribute("aria-selected", "true");
+        previewPane.hidden = true;
+        editPane.hidden = false;
+        textarea.focus();
+      }
+    }
+
+    editBtn.addEventListener("click", function () { switchTab("edit"); });
+    previewBtn.addEventListener("click", function () { switchTab("preview"); });
+  })();
+</script>
