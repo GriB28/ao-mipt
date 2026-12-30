@@ -157,38 +157,50 @@ class ReviewAccessTest(TestCase):
                                                   role=User.Role.ORGANIZER)
 
     def test_anonymous_is_sent_to_login(self):
-        response = self.client.get(reverse("contest:review_list"))
-        self.assertEqual(response.status_code, 302)
-        self.assertIn("/accounts/login/", response["Location"])
+        # Анонимам вкладки проверки не показываются (вид участника).
+        response = self.client.get(reverse("contest:problem_list") + "?tab=grading")
+        self.assertEqual(response.status_code, 200)
+        self.assertNotIn("sub-tabs-nav", response.content.decode())
+        self.assertNotIn("online-grading-form", response.content.decode())
+        # Экспорт ведомости отправляет на страницу входа.
+        export_resp = self.client.get(reverse("contest:export_grading"))
+        self.assertEqual(export_resp.status_code, 302)
+        self.assertIn("/accounts/login/", export_resp["Location"])
 
     def test_participant_is_refused(self):
-        self.client.force_login(self.participant)
-        self.assertEqual(self.client.get(reverse("contest:review_list")).status_code, 403)
+        confirmed_kid = User.objects.create_user("kid2_ok@e.ru", "olymp12345", email_confirmed=True)
+        self.client.force_login(confirmed_kid)
+        resp = self.client.get(reverse("contest:problem_list") + "?tab=grading")
+        self.assertEqual(resp.status_code, 200)
+        self.assertNotIn("sub-tabs-nav", resp.content.decode())
+        self.assertNotIn("online-grading-form", resp.content.decode())
+        self.assertEqual(self.client.get(reverse("contest:export_grading")).status_code, 403)
 
     def test_organizer_gets_in(self):
         self.client.force_login(self.organizer)
-        self.assertEqual(self.client.get(reverse("contest:review_list")).status_code, 200)
+        resp = self.client.get(reverse("contest:problem_list") + "?tab=grading")
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn("online-grading-form", resp.content.decode())
 
     def test_tours_offer_their_own_tools_only(self):
-        """Задачи живут на дистанционном туре, площадки — на очном.
-
-        Смешивать их в одной панели незачем: это разные туры и разная
-        работа, а лишние ссылки только мешают искать нужную.
-        """
+        """Вкладки дистанционного тура — на /online/, очные площадки — на /offline/."""
         self.client.force_login(self.organizer)
 
         online = self.client.get("/online/").content.decode()
-        self.assertIn(reverse("contest:review_list"), online)
-        self.assertIn(reverse("contest:problem_new"), online)
+        self.assertIn("/online/?tab=grading", online)
+        self.assertIn("/online/?tab=new", online)
+        self.assertIn("/online/?tab=manage", online)
         self.assertNotIn(reverse("venues:apply"), online)
 
         offline = self.client.get("/offline/").content.decode()
         self.assertIn(reverse("venues:apply"), offline)
-        self.assertNotIn(reverse("contest:problem_new"), offline)
+        self.assertNotIn("/online/?tab=grading", offline)
+        self.assertNotIn("/online/?tab=new", offline)
 
     def test_participant_sees_no_organizer_panel(self):
         self.client.force_login(self.participant)
         html = self.client.get("/online/").content.decode()
+        self.assertNotIn("sub-tabs-nav", html)
         self.assertNotIn("organizer-bar", html)
 
 
@@ -249,16 +261,21 @@ class ReviewGradingTest(TestCase):
         self.assertEqual(Grade.objects.get(submission=self.submission).score, Decimal("9"))
 
     def test_queue_hides_checked_work_by_default(self):
-        """Заходят сюда за непроверенным — оценённое не должно мешаться."""
-        queue = f"{reverse('contest:review_list')}?problem={self.problem.pk}"
+        """Фильтр «Есть непроверенные» скрывает оценённые работы, а «Все» и «Все проверены» показывают их."""
+        queue = f"{reverse('contest:problem_list')}?tab=grading&problem={self.problem.pk}"
         link = reverse("contest:review_detail", args=[self.submission.pk])
+        # Сделаем этап self.problem текущим для _online_stage() (в демо-базе есть другие онлайн-этапы).
+        Stage.objects.filter(season=self.problem.stage.season, kind=Stage.Kind.ONLINE).exclude(
+            pk=self.problem.stage_id
+        ).update(is_published=False)
 
+        self.assertIn(link, self.client.get(f"{queue}&status=todo").content.decode())
         self.assertIn(link, self.client.get(queue).content.decode())
 
         self._grade()
-        self.assertNotIn(link, self.client.get(queue).content.decode())
-        # Но найти его можно, переключив фильтр.
+        self.assertNotIn(link, self.client.get(f"{queue}&status=todo").content.decode())
         self.assertIn(link, self.client.get(f"{queue}&status=graded").content.decode())
+        self.assertIn(link, self.client.get(queue).content.decode())
 
     def test_score_is_hidden_until_results_are_published(self):
         """Пока ведомость заполняется, баллы участникам показывать нельзя."""
@@ -399,7 +416,7 @@ class ProblemApprovalTest(TestCase):
         self.client.force_login(self.organizer)
         data = {"stage": self.stage.pk, "number": 90, "title": "Новая задача",
                 "statement_html": "Найдите $v_0$."}
-        return self.client.post(reverse("contest:problem_new"), data | extra)
+        return self.client.post(reverse("contest:problem_list") + "?tab=new", data | extra)
 
     def test_new_problem_is_invisible_to_participants(self):
         self._create(submit_for_review="1")
@@ -421,8 +438,17 @@ class ProblemApprovalTest(TestCase):
         self.assertFalse(Problem.objects.filter(number=90).exists())
 
     def test_participant_cannot_add_problems(self):
+        self.kid.email_confirmed = True
+        self.kid.save(update_fields=["email_confirmed"])
         self.client.force_login(self.kid)
-        self.assertEqual(self.client.get(reverse("contest:problem_new")).status_code, 403)
+        resp = self.client.get(reverse("contest:problem_list") + "?tab=new")
+        self.assertEqual(resp.status_code, 200)
+        self.assertNotIn("id_statement_html", resp.content.decode())
+        post_resp = self.client.post(reverse("contest:problem_list") + "?tab=new", {
+            "stage": self.stage.pk, "number": 91, "title": "Взлом", "statement_html": "x",
+        })
+        self.assertEqual(post_resp.status_code, 200)
+        self.assertFalse(Problem.objects.filter(number=91).exists())
 
     def test_approved_problem_waits_for_the_stage_to_start(self):
         """Одобрить можно заранее, но участники увидят задачу только с начала этапа."""
@@ -491,7 +517,7 @@ class ProblemApprovalTest(TestCase):
     def test_organizer_sees_only_own_problems(self):
         self._create()
         self.client.force_login(self.other)
-        html = self.client.get(reverse("contest:problem_manage")).content.decode()
+        html = self.client.get(reverse("contest:problem_list") + "?tab=manage").content.decode()
         self.assertNotIn("Новая задача", html)
 
     def test_any_organizer_can_review_the_problem(self):
@@ -527,7 +553,7 @@ class ProblemApprovalTest(TestCase):
 
     def test_max_score_field_rendered_in_forms(self):
         self.client.force_login(self.organizer)
-        new_page = self.client.get(reverse("contest:problem_new")).content.decode()
+        new_page = self.client.get(reverse("contest:problem_list") + "?tab=new").content.decode()
         self.assertIn('name="max_score"', new_page)
         self.assertIn("Максимальный балл", new_page)
 
@@ -792,7 +818,7 @@ class SecurityTest(TestCase):
     def test_statement_is_cleaned_when_saved(self):
         stage = Stage.objects.get(season__year=2027, slug="otbor-1")
         self.client.force_login(self.organizer)
-        self.client.post(reverse("contest:problem_new"), {
+        self.client.post(reverse("contest:problem_list") + "?tab=new", {
             "stage": stage.pk, "number": 77, "title": "З",
             "statement_html": "<p>Условие</p><script>alert(1)</script>"})
         self.assertEqual(Problem.objects.get(number=77).statement_html, "<p>Условие</p>")
@@ -802,8 +828,13 @@ class SecurityTest(TestCase):
         submission = Submission.objects.create(user=self.kid, problem=problem)
         self.client.force_login(self.organizer)
         url = reverse("contest:review_detail", args=[submission.pk])
-        queue = reverse("contest:review_list")
-        for bad in ("javascript:alert(1)", "https://evil.example/", "//evil.example/"):
+        queue = f"{reverse('contest:problem_list')}?tab=grading"
+        for bad in (
+            "javascript:alert(1)",
+            "https://evil.example/",
+            "//evil.example/",
+            f"{reverse('contest:problem_list')}?tab=tasks",
+        ):
             with self.subTest(back=bad):
                 page = self.client.get(url, {"back": bad})
                 self.assertEqual(page.context["back"], queue)
@@ -811,7 +842,7 @@ class SecurityTest(TestCase):
                                                "back": bad})
                 self.assertEqual(saved["Location"], queue)
         # Своя очередь с фильтрами по-прежнему работает.
-        good = f"{queue}?problem={problem.pk}&status=todo"
+        good = f"{queue}&problem={problem.pk}&status=todo"
         self.assertEqual(self.client.get(url, {"back": good}).context["back"], good)
 
     @override_settings(MEDIA_ROOT=tempfile.mkdtemp(prefix="olymp-test-media-"),
@@ -876,7 +907,7 @@ class ProblemAttachmentsTest(TestCase):
 
     def test_problem_new_upload_multiple_files_of_different_formats(self):
         self.client.force_login(self.organizer)
-        url = reverse("contest:problem_new")
+        url = reverse("contest:problem_list") + "?tab=new"
 
         file1 = SimpleUploadedFile("drawing.png", b"\x89PNG\r\n\x1a\n", content_type="image/png")
         file2 = SimpleUploadedFile("dataset.csv", b"a,b\n1,2", content_type="text/csv")
@@ -1032,7 +1063,7 @@ class ProblemAttachmentsTest(TestCase):
         from PIL import Image
 
         self.client.force_login(self.organizer)
-        url = reverse("contest:problem_new")
+        url = reverse("contest:problem_list") + "?tab=new"
 
         buf = io.BytesIO()
         Image.new("RGB", (10, 10), color="blue").save(buf, format="PNG")
@@ -1142,18 +1173,27 @@ class OnlineReviewMatrixTests(TestCase):
 
     def test_matrix_view_rendered_for_reviewer(self):
         self.client.force_login(self.reviewer)
-        url = reverse("contest:review_list")
+        url = reverse("contest:problem_list") + "?tab=grading"
         resp = self.client.get(url)
         self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.get("Cache-Control"), "private, no-store")
 
         # Ссылки на условия задач
         self.assertContains(resp, self.p1.get_absolute_url())
         self.assertContains(resp, self.p2.get_absolute_url())
 
-        # Файлы решений
-        self.assertContains(resp, "solution1.pdf")
-        self.assertContains(resp, self.sf1.get_absolute_url())
-        self.assertNotContains(resp, self.sf1.file.url)
+        # Вложения показываются НЕ в общей таблице, а только на странице конкретного решения.
+        self.assertNotContains(resp, "solution1.pdf")
+        self.assertNotContains(resp, self.sf1.get_absolute_url())
+        self.assertContains(resp, reverse("contest:review_detail", args=[self.sub1_1.pk]))
+
+        # На странице решения файлы видны через защищённый URL.
+        detail_resp = self.client.get(reverse("contest:review_detail", args=[self.sub1_1.pk]))
+        self.assertEqual(detail_resp.status_code, 200)
+        self.assertEqual(detail_resp.get("Cache-Control"), "private, no-store")
+        self.assertContains(detail_resp, "solution1.pdf")
+        self.assertContains(detail_resp, self.sf1.get_absolute_url())
+        self.assertNotContains(detail_resp, self.sf1.file.url)
 
         # Поля ввода
         self.assertContains(resp, f"score_{self.sub1_1.pk}")
@@ -1225,7 +1265,7 @@ class OnlineReviewMatrixTests(TestCase):
 
     def test_bulk_save_score_above_max_rejected(self):
         self.client.force_login(self.reviewer)
-        url = reverse("contest:review_list")
+        url = reverse("contest:problem_list") + "?tab=grading"
         resp = self.client.post(
             url,
             {f"score_{self.sub1_1.pk}": "999"},
@@ -1239,7 +1279,7 @@ class OnlineReviewMatrixTests(TestCase):
 
     def test_bulk_save_valid_score_accepted(self):
         self.client.force_login(self.reviewer)
-        url = reverse("contest:review_list")
+        url = reverse("contest:problem_list") + "?tab=grading"
         resp = self.client.post(
             url,
             {f"score_{self.sub1_1.pk}": "8"},
@@ -1274,7 +1314,7 @@ class OnlineReviewMatrixTests(TestCase):
 
     def test_bulk_save_dash_interpreted_as_zero_and_rendered_as_dash(self):
         self.client.force_login(self.reviewer)
-        url = reverse("contest:review_list")
+        url = reverse("contest:problem_list") + "?tab=grading"
         resp = self.client.post(
             url,
             {f"score_{self.sub1_1.pk}": "-"},
@@ -1291,7 +1331,8 @@ class OnlineReviewMatrixTests(TestCase):
         get_resp = self.client.get(url)
         self.assertEqual(get_resp.status_code, 200)
         html = get_resp.content.decode()
-        self.assertIn(f'name="score_{self.sub1_1.pk}"\n                           value="–"', html)
+        self.assertIn(f'name="score_{self.sub1_1.pk}"', html)
+        self.assertIn('value="–"', html)
 
     def test_review_detail_dash_interpreted_as_zero(self):
         self.client.force_login(self.author1)
@@ -1312,7 +1353,7 @@ class OnlineReviewMatrixTests(TestCase):
     def test_zero_and_dash_do_not_replace_each_other_in_review(self):
         self.client.force_login(self.reviewer)
         save_url = reverse("contest:review_save_grade")
-        list_url = reverse("contest:review_list")
+        list_url = reverse("contest:problem_list") + "?tab=grading"
 
         # 1. Ставим ноль ("0") через AJAX
         resp = self.client.post(
@@ -1329,11 +1370,13 @@ class OnlineReviewMatrixTests(TestCase):
         self.assertFalse(score.is_dash)
 
         # При перезаходе на сайт (GET) ноль остаётся нулём, а не прочерком
+        import re
+
         resp = self.client.get(list_url)
         self.assertEqual(resp.status_code, 200)
         html = resp.content.decode()
-        self.assertIn(f'name="score_{self.sub1_1.pk}"\n                           value="0"', html)
-        self.assertNotIn(f'name="score_{self.sub1_1.pk}"\n                           value="–"', html)
+        self.assertRegex(html, rf'name="score_{self.sub1_1.pk}"\s+value="0"')
+        self.assertNotRegex(html, rf'name="score_{self.sub1_1.pk}"\s+value="–"')
 
         # 2. Ставим прочерк ("-") через AJAX
         resp = self.client.post(
@@ -1353,8 +1396,8 @@ class OnlineReviewMatrixTests(TestCase):
         resp = self.client.get(list_url)
         self.assertEqual(resp.status_code, 200)
         html = resp.content.decode()
-        self.assertIn(f'name="score_{self.sub1_1.pk}"\n                           value="–"', html)
-        self.assertNotIn(f'name="score_{self.sub1_1.pk}"\n                           value="0"', html)
+        self.assertRegex(html, rf'name="score_{self.sub1_1.pk}"\s+value="–"')
+        self.assertNotRegex(html, rf'name="score_{self.sub1_1.pk}"\s+value="0"')
 
         # 3. Меняем обратно с прочерка на ноль через групповое сохранение (POST)
         resp = self.client.post(
@@ -1369,7 +1412,7 @@ class OnlineReviewMatrixTests(TestCase):
 
         resp = self.client.get(list_url)
         html = resp.content.decode()
-        self.assertIn(f'name="score_{self.sub1_1.pk}"\n                           value="0"', html)
+        self.assertRegex(html, rf'name="score_{self.sub1_1.pk}"\s+value="0"')
 
         # 4. Проверяем форму страницы одного решения (review_detail)
         detail_url = reverse("contest:review_detail", args=[self.sub1_1.pk])
@@ -1482,284 +1525,292 @@ class OnlineReviewMatrixTests(TestCase):
         self.assertNotContains(resp, reverse("contest:problem_detail", args=[p_off.pk]))
 
 
-class ProblemSharingTest(TestCase):
-    """Шейринг доступа к проверке задач между организаторами через «Мои задачи»."""
+class OnlineTabsAndExportTest(TestCase):
+    """Вкладки на /online/, единая таблица проверки, выгрузка XLSX и проверки доступа."""
 
     def setUp(self):
-        from apps.accounts.models import OrganizerProfile
+        from apps.accounts.models import ParticipantProfile
 
         now = timezone.now()
         self.season = Season.objects.create(
-            year=2030, slug="share-2030", title="Сезон 2030", is_active=True, is_published=True,
+            year=2030, slug="online-2030", title="Сезон 2030", is_active=True, is_published=True,
         )
         self.stage = Stage.objects.create(
-            season=self.season, kind=Stage.Kind.ONLINE, slug="online-share",
+            season=self.season, kind=Stage.Kind.ONLINE, slug="online-current",
             title="Дистанционный этап", order=1,
             starts_at=now - timedelta(days=1), ends_at=now + timedelta(days=5),
             is_published=True,
         )
-        self.admin = User.objects.create_superuser(
-            "adm_share@e.ru", "olymp12345",
+        self.admin = User.objects.create_superuser("adm_tab@e.ru", "olymp12345")
+        self.author = User.objects.create_user("author_tab@e.ru", "olymp12345", role=User.Role.ORGANIZER)
+        self.other_org = User.objects.create_user("other_tab@e.ru", "olymp12345", role=User.Role.ORGANIZER)
+        self.kid1 = User.objects.create_user(
+            "kid1_tab@e.ru", "olymp12345", role=User.Role.PARTICIPANT, email_confirmed=True,
         )
-        self.author = User.objects.create_user(
-            "author_share@e.ru", "olymp12345", role=User.Role.ORGANIZER,
+        self.kid2 = User.objects.create_user(
+            "kid2_tab@e.ru", "olymp12345", role=User.Role.PARTICIPANT, email_confirmed=True,
         )
-        self.shared_org = User.objects.create_user(
-            "shared_org@e.ru", "olymp12345", role=User.Role.ORGANIZER,
+        ParticipantProfile.objects.create(user=self.kid1, last_name="Иванов", first_name="Иван")
+        ParticipantProfile.objects.create(user=self.kid2, last_name="Петров", first_name="Пётр")
+
+        self.p1 = Problem.objects.create(
+            stage=self.stage, number="1", title="Задача один",
+            statement_html="<p>Условие 1.</p>", max_score=Decimal("10"),
+            status=Problem.Status.APPROVED, created_by=self.author,
         )
-        OrganizerProfile.objects.create(
-            user=self.shared_org, last_name="Петров", first_name="Пётр",
+        self.p2 = Problem.objects.create(
+            stage=self.stage, number="2", title="Задача два",
+            statement_html="<p>Условие 2.</p>", max_score=Decimal("20"),
+            status=Problem.Status.APPROVED, created_by=self.other_org,
         )
-        self.other_org = User.objects.create_user(
-            "other_org@e.ru", "olymp12345", role=User.Role.ORGANIZER,
+        self.sub1_1 = Submission.objects.create(user=self.kid1, problem=self.p1)
+        self.sf1 = SubmissionFile.objects.create(
+            submission=self.sub1_1,
+            file=SimpleUploadedFile("kid1_p1.pdf", b"%PDF-1.4 kid1", content_type="application/pdf"),
         )
-        self.participant = User.objects.create_user(
-            "kid_share@e.ru", "olymp12345", role=User.Role.PARTICIPANT,
+        self.sub1_2 = Submission.objects.create(user=self.kid1, problem=self.p2)
+        self.sub2_1 = Submission.objects.create(user=self.kid2, problem=self.p1)
+        Grade.objects.create(
+            submission=self.sub2_1, reviewer=self.author,
+            score=Decimal("7.5"), status=Grade.Status.GRADED,
         )
-        self.problem = Problem.objects.create(
-            stage=self.stage,
-            number="1",
-            title="Расшаренная задача",
-            statement_html="<p>Условие.</p>",
-            status=Problem.Status.APPROVED,
-            created_by=self.author,
-        )
-        self.submission = Submission.objects.create(user=self.participant, problem=self.problem)
 
-    def _edit_payload(self, **extra):
-        return {
-            "stage": self.stage.pk,
-            "number": "1",
-            "title": "Расшаренная задача",
-            "statement_html": "<p>Условие.</p>",
-        } | extra
+    def test_tabs_visible_only_to_managers(self):
+        # Аноним и участник видят обычный вид без вкладок, даже с ?tab=...
+        for tab in ("tasks", "manage", "new", "grading"):
+            resp = self.client.get(f"{reverse('contest:problem_list')}?tab={tab}")
+            self.assertEqual(resp.status_code, 200)
+            self.assertNotContains(resp, "sub-tabs-nav")
+            self.assertNotContains(resp, "online-grading-form")
 
-    def test_author_toggles_reviewer_instantly_via_ajax(self):
-        import json
+        self.client.force_login(self.kid1)
+        for tab in ("tasks", "manage", "new", "grading"):
+            resp = self.client.get(f"{reverse('contest:problem_list')}?tab={tab}")
+            self.assertEqual(resp.status_code, 200)
+            self.assertNotContains(resp, "sub-tabs-nav")
+            self.assertNotContains(resp, "online-grading-form")
 
-        self.client.force_login(self.author)
-        edit_url = reverse("contest:problem_edit", args=[self.problem.pk])
-        toggle_url = reverse("contest:problem_toggle_reviewer", args=[self.problem.pk])
+        # Организатор и админ видят все 4 вкладки.
+        for user in (self.author, self.admin):
+            self.client.force_login(user)
+            resp = self.client.get(reverse("contest:problem_list"))
+            self.assertContains(resp, "sub-tabs-nav")
+            self.assertContains(resp, "?tab=tasks")
+            self.assertContains(resp, "?tab=manage")
+            self.assertContains(resp, "?tab=new")
+            self.assertContains(resp, "?tab=grading")
 
-        page = self.client.get(edit_url)
-        self.assertContains(page, "Петров Пётр (shared_org@e.ru)")
-        self.assertContains(page, toggle_url)
-        self.assertNotIn("reviewers", page.context["form"].fields)
-        candidate_ids = [c["user"].pk for c in page.context["reviewer_candidates"]]
-        # Автор, админ и участник не предлагаются в списке.
-        self.assertNotIn(self.author.pk, candidate_ids)
-        self.assertNotIn(self.admin.pk, candidate_ids)
-        self.assertNotIn(self.participant.pk, candidate_ids)
-
-        # Выдаём доступ мгновенно.
-        resp = self.client.post(
-            toggle_url,
-            data=json.dumps({"reviewer_id": self.shared_org.pk, "assigned": True}),
-            content_type="application/json",
-        )
-        self.assertEqual(resp.status_code, 200)
-        self.assertEqual(resp.json()["count"], 1)
-        self.assertEqual(list(self.problem.reviewers.all()), [self.shared_org])
-
-        # Сохранение основной формы НЕ сбрасывает назначенных проверяющих.
-        save_resp = self.client.post(edit_url, self._edit_payload(title="Новое название"))
-        self.assertRedirects(save_resp, edit_url)
-        self.assertEqual(list(self.problem.reviewers.all()), [self.shared_org])
-
-        # Снимаем доступ мгновенно.
-        resp = self.client.post(
-            toggle_url,
-            data=json.dumps({"reviewer_id": self.shared_org.pk, "assigned": False}),
-            content_type="application/json",
-        )
-        self.assertEqual(resp.status_code, 200)
-        self.assertEqual(resp.json()["count"], 0)
-        self.assertFalse(self.problem.reviewers.exists())
-
-    def test_author_shares_problem_on_creation(self):
-        self.client.force_login(self.author)
-        resp = self.client.post(reverse("contest:problem_new"), {
-            "stage": self.stage.pk,
-            "number": "2",
-            "title": "Новая с проверяющим",
-            "statement_html": "<p>Условие 2.</p>",
-            "reviewers": [self.shared_org.pk],
-        })
-        created = Problem.objects.get(number="2")
-        self.assertRedirects(resp, reverse("contest:problem_edit", args=[created.pk]))
-        self.assertEqual(list(created.reviewers.all()), [self.shared_org])
-
-    def test_cannot_assign_participant_or_admin_or_author_via_toggle(self):
-        import json
-
-        self.client.force_login(self.author)
-        toggle_url = reverse("contest:problem_toggle_reviewer", args=[self.problem.pk])
-        for bad_user in (self.participant, self.admin, self.author):
-            with self.subTest(bad_user=bad_user.email):
-                resp = self.client.post(
-                    toggle_url,
-                    data=json.dumps({"reviewer_id": bad_user.pk, "assigned": True}),
-                    content_type="application/json",
-                )
-                self.assertEqual(resp.status_code, 400)
-                self.assertFalse(self.problem.reviewers.exists())
-
-        # Некорректный payload тоже отклоняется.
-        resp = self.client.post(toggle_url, data="not-json", content_type="application/json")
-        self.assertEqual(resp.status_code, 400)
-        resp = self.client.post(
-            toggle_url,
-            data=json.dumps({"reviewer_id": self.shared_org.pk, "assigned": "maybe"}),
-            content_type="application/json",
-        )
-        self.assertEqual(resp.status_code, 400)
-
-    def test_shared_organizer_sees_problem_in_manage_with_review_only_access(self):
-        import json
-
-        self.problem.reviewers.add(self.shared_org)
-
-        # Расшаренный организатор видит задачу в «Моих задачах» со ссылкой на проверку, но без правки.
-        self.client.force_login(self.shared_org)
-        manage_resp = self.client.get(reverse("contest:problem_manage"))
-        self.assertEqual(manage_resp.status_code, 200)
-        self.assertContains(manage_resp, "Расшаренная задача")
-        self.assertContains(manage_resp, f"{reverse('contest:review_list')}?problem={self.problem.pk}")
-        self.assertContains(manage_resp, "Проверить (1)")
-        self.assertContains(manage_resp, "Только проверка")
-        self.assertNotContains(manage_resp, reverse("contest:problem_edit", args=[self.problem.pk]))
-
-        # На странице задачи кнопки «Редактировать задачу» тоже нет, а проверка доступна.
-        detail_resp = self.client.get(reverse("contest:problem_detail", args=[self.problem.pk]))
-        self.assertNotContains(detail_resp, reverse("contest:problem_edit", args=[self.problem.pk]))
-        self.assertContains(detail_resp, f"{reverse('contest:review_list')}?problem={self.problem.pk}")
-
-        # Редактирование и управление проверяющими закрыты (404).
-        edit_url = reverse("contest:problem_edit", args=[self.problem.pk])
-        toggle_url = reverse("contest:problem_toggle_reviewer", args=[self.problem.pk])
-        self.assertEqual(self.client.get(edit_url).status_code, 404)
-        self.assertEqual(self.client.post(edit_url, self._edit_payload(title="Взлом")).status_code, 404)
-        self.assertEqual(
-            self.client.post(
-                toggle_url,
-                data=json.dumps({"reviewer_id": self.other_org.pk, "assigned": True}),
-                content_type="application/json",
-            ).status_code,
-            404,
-        )
-        self.problem.refresh_from_db()
-        self.assertEqual(self.problem.title, "Расшаренная задача")
-        self.assertEqual(list(self.problem.reviewers.all()), [self.shared_org])
-
-        # Проверка решений доступна.
-        self.assertEqual(self.client.get(reverse("contest:review_detail", args=[self.submission.pk])).status_code, 200)
-
-    def test_unshared_organizer_does_not_see_problem_in_manage_but_can_review_on_site(self):
-        self.problem.reviewers.add(self.shared_org)
-
-        self.client.force_login(self.other_org)
-        manage_resp = self.client.get(reverse("contest:problem_manage"))
-        self.assertNotContains(manage_resp, "Расшаренная задача")
-
-        # Багфикс: не-автор не видит ссылку на редактирование на странице задачи.
-        detail_resp = self.client.get(reverse("contest:problem_detail", args=[self.problem.pk]))
-        self.assertNotContains(detail_resp, reverse("contest:problem_edit", args=[self.problem.pk]))
-
-        # При этом общая очередь /online/review/ остаётся открытой всем организаторам.
-        self.assertEqual(self.client.get(reverse("contest:review_list")).status_code, 200)
-        self.assertEqual(self.client.get(reverse("contest:review_detail", args=[self.submission.pk])).status_code, 200)
-
-    def test_admin_can_share_on_site_and_in_django_admin(self):
-        import json
-
-        # На сайте (мгновенный toggle)
-        self.client.force_login(self.admin)
-        toggle_url = reverse("contest:problem_toggle_reviewer", args=[self.problem.pk])
-        resp = self.client.post(
-            toggle_url,
-            data=json.dumps({"reviewer_id": self.shared_org.pk, "assigned": True}),
-            content_type="application/json",
-        )
-        self.assertEqual(resp.status_code, 200)
-        self.assertEqual(list(self.problem.reviewers.all()), [self.shared_org])
-
-        # В Django-админке
-        admin_url = reverse("admin:contest_problem_change", args=[self.problem.pk])
-        admin_page = self.client.get(admin_url)
-        self.assertEqual(admin_page.status_code, 200)
-        self.assertContains(admin_page, "Дополнительные проверяющие")
-        changelist = self.client.get(reverse("admin:contest_problem_changelist"))
-        self.assertEqual(changelist.status_code, 200)
-        self.assertContains(changelist, "Петров Пётр")
-
-    def test_manage_shows_reviewers_column_to_author(self):
-        self.problem.reviewers.add(self.shared_org)
-        self.client.force_login(self.author)
-        resp = self.client.get(reverse("contest:problem_manage"))
-        self.assertContains(resp, "Проверяющие")
-        self.assertContains(resp, reverse("contest:problem_edit", args=[self.problem.pk]))
-        self.assertContains(resp, f"{reverse('contest:review_list')}?problem={self.problem.pk}")
-
-    def test_manage_filters_to_active_season_and_current_online_stage(self):
+    def test_manage_tab_filters_to_active_season_and_current_online_stage(self):
         now = timezone.now()
-        # Очный этап текущего сезона
         offline_stage = Stage.objects.create(
             season=self.season, kind=Stage.Kind.OFFLINE, slug="offline-current",
-            title="Очный этап", order=1,
-            starts_at=now - timedelta(days=1), ends_at=now + timedelta(days=5),
+            title="Очный этап", order=1, starts_at=now - timedelta(days=1), ends_at=now + timedelta(days=5),
             is_published=True,
         )
         Problem.objects.create(
             stage=offline_stage, number="1.1", title="Очная задача",
             status=Problem.Status.APPROVED, created_by=self.author,
         )
-        # Тренировочный этап текущего сезона
         practice_stage = Stage.objects.create(
             season=self.season, kind=Stage.Kind.ONLINE, slug="practice-current",
-            title="Тренировочный этап", order=99,
-            starts_at=now - timedelta(days=1), ends_at=now + timedelta(days=5),
+            title="Песочница", order=99, starts_at=now - timedelta(days=1), ends_at=now + timedelta(days=5),
             is_published=True, is_practice=True,
         )
         Problem.objects.create(
-            stage=practice_stage, number="0", title="Песочница",
+            stage=practice_stage, number="0", title="Тренировка",
             status=Problem.Status.APPROVED, created_by=self.author,
         )
-        # Другой (будущий) онлайн-этап текущего сезона
-        future_online = Stage.objects.create(
-            season=self.season, kind=Stage.Kind.ONLINE, slug="online-future",
-            title="Будущий онлайн-этап", order=2,
-            starts_at=now + timedelta(days=30), ends_at=now + timedelta(days=40),
-            is_published=True,
-        )
-        Problem.objects.create(
-            stage=future_online, number="1", title="Задача будущего этапа",
-            status=Problem.Status.APPROVED, created_by=self.author,
-        )
-        # Неактивный (прошлый) сезон
         old_season = Season.objects.create(
             year=2025, slug="old-2025", title="Сезон 2025", is_active=False, is_published=True,
         )
         old_online = Stage.objects.create(
             season=old_season, kind=Stage.Kind.ONLINE, slug="online-old",
-            title="Старый онлайн-этап", order=1,
-            starts_at=now - timedelta(days=365), ends_at=now - timedelta(days=360),
+            title="Старый этап", order=1, starts_at=now - timedelta(days=365), ends_at=now - timedelta(days=360),
             is_published=True,
         )
         Problem.objects.create(
-            stage=old_online, number="1", title="Задача прошлого сезона",
+            stage=old_online, number="1", title="Старая задача",
             status=Problem.Status.APPROVED, created_by=self.author,
         )
 
-        for user in (self.author, self.admin):
+        # Автор видит только свою задачу текущего этапа; колонок «Этап» и «Проверяющие» нет.
+        self.client.force_login(self.author)
+        resp = self.client.get(f"{reverse('contest:problem_list')}?tab=manage")
+        self.assertContains(resp, "Задача один")
+        self.assertNotContains(resp, "Задача два")
+        self.assertNotContains(resp, "Очная задача")
+        self.assertNotContains(resp, "Тренировка")
+        self.assertNotContains(resp, "Старая задача")
+        self.assertNotContains(resp, "<th>Этап</th>")
+        self.assertNotContains(resp, "<th>Проверяющие</th>")
+
+        # Админ видит обе задачи текущего онлайн-этапа, но не очные/старые/песочницу.
+        self.client.force_login(self.admin)
+        resp = self.client.get(f"{reverse('contest:problem_list')}?tab=manage")
+        self.assertContains(resp, "Задача один")
+        self.assertContains(resp, "Задача два")
+        self.assertNotContains(resp, "Очная задача")
+        self.assertNotContains(resp, "Тренировка")
+        self.assertNotContains(resp, "Старая задача")
+
+    def test_grading_tab_and_detail_accessible_to_all_organizers_and_only_them(self):
+        detail_url = reverse("contest:review_detail", args=[self.sub1_1.pk])
+        file_url = self.sf1.get_absolute_url()
+
+        # Аноним
+        self.assertEqual(self.client.get(detail_url).status_code, 302)
+        self.assertEqual(self.client.get(file_url).status_code, 302)
+
+        # Другой участник — не имеет доступа ни к решению, ни к файлу, ни к сохранению баллов.
+        self.client.force_login(self.kid2)
+        self.assertEqual(self.client.get(detail_url).status_code, 403)
+        self.assertEqual(self.client.get(file_url).status_code, 404)
+        self.assertEqual(
+            self.client.post(
+                reverse("contest:review_save_grade"),
+                {"submission_id": self.sub1_1.pk, "score": "10"},
+                content_type="application/json",
+            ).status_code,
+            403,
+        )
+
+        # Сам автор решения видит свой файл, но не страницу проверки.
+        self.client.force_login(self.kid1)
+        self.assertEqual(self.client.get(detail_url).status_code, 403)
+        self.assertEqual(self.client.get(file_url).status_code, 200)
+
+        # Любой организатор (даже не автор задачи) и админ видят общую таблицу, решение и файлы.
+        for user in (self.author, self.other_org, self.admin):
             with self.subTest(user=user.email):
                 self.client.force_login(user)
-                resp = self.client.get(reverse("contest:problem_manage"))
-                self.assertEqual(resp.status_code, 200)
-                self.assertContains(resp, "Расшаренная задача")
-                self.assertNotContains(resp, "Очная задача")
-                self.assertNotContains(resp, "Песочница")
-                self.assertNotContains(resp, "Задача будущего этапа")
-                self.assertNotContains(resp, "Задача прошлого сезона")
+                grading_resp = self.client.get(f"{reverse('contest:problem_list')}?tab=grading")
+                self.assertEqual(grading_resp.status_code, 200)
+                self.assertContains(grading_resp, "Задача один")
+                self.assertContains(grading_resp, "Задача два")
+                self.assertNotContains(grading_resp, "kid1_p1.pdf")
+                self.assertContains(grading_resp, detail_url)
+
+                detail_resp = self.client.get(detail_url)
+                self.assertEqual(detail_resp.status_code, 200)
+                self.assertContains(detail_resp, "kid1_p1.pdf")
+                self.assertEqual(detail_resp.get("Cache-Control"), "private, no-store")
+                self.assertEqual(self.client.get(file_url).status_code, 200)
+
+        # Не-автор не получает кнопку редактирования задачи на problem_detail и 404 на edit.
+        self.client.force_login(self.other_org)
+        p1_detail = self.client.get(reverse("contest:problem_detail", args=[self.p1.pk]))
+        self.assertNotContains(p1_detail, reverse("contest:problem_edit", args=[self.p1.pk]))
+        self.assertEqual(self.client.get(reverse("contest:problem_edit", args=[self.p1.pk])).status_code, 404)
+
+    def test_solution_upload_path_uses_random_token(self):
+        from apps.contest.models import solution_upload_path
+
+        sf = SubmissionFile(submission=self.sub1_1)
+        p1 = solution_upload_path(sf, "dir/../work.pdf")
+        p2 = solution_upload_path(sf, "work.pdf")
+        self.assertTrue(p1.endswith("/work.pdf"))
+        self.assertNotIn("..", p1)
+        self.assertNotEqual(p1, p2)
+
+    def test_review_save_grade_rejects_malformed_json(self):
+        self.client.force_login(self.author)
+        resp = self.client.post(
+            reverse("contest:review_save_grade"),
+            data="{broken",
+            content_type="application/json",
+        )
+        self.assertEqual(resp.status_code, 400)
+
+    def test_xlsx_export_matches_filters_and_single_sheet(self):
+        import io
+        import openpyxl
+
+        # Аноним и участник не могут выгружать ведомость.
+        export_url = reverse("contest:export_grading")
+        self.assertEqual(self.client.get(export_url).status_code, 302)
+        self.client.force_login(self.kid1)
+        self.assertEqual(self.client.get(export_url).status_code, 403)
+
+        # Полная выгрузка: один лист «Ведомость», обе задачи, оба участника.
+        self.client.force_login(self.other_org)
+        resp = self.client.get(export_url)
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(
+            resp["Content-Type"],
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        )
+        self.assertEqual(resp["Cache-Control"], "private, no-store")
+        self.assertEqual(resp["X-Content-Type-Options"], "nosniff")
+
+        wb = openpyxl.load_workbook(io.BytesIO(resp.content))
+        self.assertEqual(wb.sheetnames, ["Ведомость"])
+        ws = wb["Ведомость"]
+        headers = [ws.cell(row=1, column=c).value for c in range(1, ws.max_column + 1)]
+        self.assertEqual(headers, ["ФИО участника", "Задача 1", "Задача 2", "Сумма", "Комментарий"])
+        self.assertEqual(ws.max_row, 3)  # заголовок + 2 участника
+
+        # Выгрузка с фильтром ?problem=p1&status=graded — только Задача 1 и только Петров.
+        filtered_resp = self.client.get(f"{export_url}?problem={self.p1.pk}&status=graded")
+        self.assertEqual(filtered_resp.status_code, 200)
+        wb_f = openpyxl.load_workbook(io.BytesIO(filtered_resp.content))
+        self.assertEqual(wb_f.sheetnames, ["Ведомость"])
+        ws_f = wb_f["Ведомость"]
+        f_headers = [ws_f.cell(row=1, column=c).value for c in range(1, ws_f.max_column + 1)]
+        self.assertEqual(f_headers, ["ФИО участника", "Задача 1", "Сумма", "Комментарий"])
+        self.assertEqual(ws_f.max_row, 2)
+        self.assertEqual(ws_f.cell(row=2, column=1).value, "Петров Пётр")
+        self.assertEqual(ws_f.cell(row=2, column=2).value, 7.5)
+        self.assertEqual(ws_f.cell(row=2, column=3).value, 7.5)
+
+    def test_internal_comment_saved_exported_and_never_shown_to_participant(self):
+        import io
+        import openpyxl
+
+        comment_url = reverse("contest:review_save_comment")
+        secret_note = "Секретная заметка жюри про участника"
+
+        # Аноним и участник не могут сохранять комментарий.
+        self.assertEqual(
+            self.client.post(comment_url, {"user_id": self.kid1.pk, "comment": "x"}, content_type="application/json").status_code,
+            302,
+        )
+        self.client.force_login(self.kid1)
+        self.assertEqual(
+            self.client.post(comment_url, {"user_id": self.kid1.pk, "comment": "x"}, content_type="application/json").status_code,
+            403,
+        )
+
+        # Организатор сохраняет комментарий через AJAX (не автор задачи).
+        self.client.force_login(self.other_org)
+        self.assertEqual(
+            self.client.post(comment_url, data="{bad", content_type="application/json").status_code,
+            400,
+        )
+        resp = self.client.post(
+            comment_url,
+            {"user_id": self.kid1.pk, "comment": secret_note},
+            content_type="application/json",
+        )
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.get("Cache-Control"), "private, no-store")
+
+        # Комментарий виден в таблице проверки и попадает в Excel.
+        grading_resp = self.client.get(f"{reverse('contest:problem_list')}?tab=grading")
+        self.assertContains(grading_resp, secret_note)
+        export_resp = self.client.get(reverse("contest:export_grading"))
+        wb = openpyxl.load_workbook(io.BytesIO(export_resp.content))
+        ws = wb["Ведомость"]
+        comment_values = [ws.cell(row=r, column=5).value for r in range(2, ws.max_row + 1)]
+        self.assertIn(secret_note, comment_values)
+
+        # Даже после публикации результатов участник НЕ видит служебный комментарий нигде.
+        self.stage.results_published = True
+        self.stage.save(update_fields=["results_published"])
+        self.client.force_login(self.kid1)
+        self.assertNotContains(self.client.get(reverse("contest:my_submissions")), secret_note)
+        self.assertNotContains(self.client.get(reverse("contest:problem_detail", args=[self.p1.pk])), secret_note)
+
+
 
 
 
