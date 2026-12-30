@@ -110,6 +110,16 @@ class ProblemQuerySet(models.QuerySet):
             return self.all()
         return self.filter(created_by=user)
 
+    def manageable_by(self, user):
+        """Задачи в списке «Мои задачи»: свои, расшаренные для проверки, или все для админа."""
+        from apps.accounts.models import User
+
+        if not user.is_authenticated:
+            return self.none()
+        if user.is_superuser or user.role == User.Role.ADMIN:
+            return self.all()
+        return self.filter(models.Q(created_by=user) | models.Q(reviewers=user)).distinct()
+
 
 class Problem(TimeStampedModel):
     """
@@ -163,6 +173,14 @@ class Problem(TimeStampedModel):
         related_name="authored_problems", verbose_name="автор задачи",
         limit_choices_to={"role__in": ["organizer", "admin"]},
     )
+    reviewers = models.ManyToManyField(
+        settings.AUTH_USER_MODEL,
+        blank=True,
+        related_name="reviewed_problems",
+        verbose_name="дополнительные проверяющие",
+        help_text="Организаторы, у которых задача появится в «Моих задачах» с доступом к проверке решений",
+        limit_choices_to={"role": "organizer"},
+    )
 
     solution_pdf = models.FileField("разбор (PDF)", upload_to=problem_upload_path, blank=True,
                                     validators=[validate_upload_size])
@@ -208,6 +226,12 @@ class Problem(TimeStampedModel):
             else:
                 parts.append((1, part))
         return parts
+
+    def can_be_edited_by(self, user) -> bool:
+        """Кто вправе редактировать задачу и управлять списком проверяющих: автор или админ."""
+        if not (user and user.is_authenticated):
+            return False
+        return user.is_admin or self.created_by_id == user.pk
 
     def can_be_reviewed_by(self, user) -> bool:
         """Кто вправе проверять решения этой задачи: любой организатор или админ."""
