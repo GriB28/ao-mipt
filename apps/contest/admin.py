@@ -14,25 +14,46 @@ class AttachmentInline(admin.TabularInline):
 @admin.register(Problem)
 class ProblemAdmin(admin.ModelAdmin):
     """
-    Одобрение задач.
+    Одобрение задач и назначение проверяющих.
 
     Задачу заводит организатор и отправляет на одобрение; участники видят
-    её только после статуса «Одобрена». Здесь же администратор назначает
-    дополнительных проверяющих — кроме автора задачи.
+    её только после статуса «Одобрена». Автор или администратор может
+    открыть доступ к проверке задачи другим организаторам («Мои задачи»).
     """
 
-    list_display = ("number", "title", "stage", "status", "created_by")
+    list_display = ("number", "title", "stage", "status", "created_by", "reviewers_display")
     list_filter = ("stage__season", "stage", "status")
     search_fields = ("title",)
     autocomplete_fields = ("created_by",)
+    filter_horizontal = ("reviewers",)
     inlines = [AttachmentInline]
     actions = ["approve", "reject"]
+
+    def get_queryset(self, request):
+        return super().get_queryset(request).prefetch_related("reviewers", "reviewers__organizer_profile")
+
+    @admin.display(description="проверяющие")
+    def reviewers_display(self, obj):
+        items = list(obj.reviewers.all())
+        if not items:
+            return "—"
+        names = []
+        for u in items:
+            profile = getattr(u, "organizer_profile", None)
+            names.append(profile.full_name if profile and profile.full_name else u.email)
+        return ", ".join(names)
 
     def formfield_for_foreignkey(self, db_field, request, **kwargs):
         if db_field.name == "created_by":
             from apps.accounts.models import User
             kwargs["queryset"] = User.objects.filter(role__in=[User.Role.ORGANIZER, User.Role.ADMIN])
         return super().formfield_for_foreignkey(db_field, request, **kwargs)
+
+    def formfield_for_manytomany(self, db_field, request, **kwargs):
+        if db_field.name == "reviewers":
+            from apps.accounts.models import User
+            kwargs["queryset"] = User.objects.filter(role=User.Role.ORGANIZER).select_related("organizer_profile")
+        return super().formfield_for_manytomany(db_field, request, **kwargs)
 
 
     @admin.action(description="Одобрить выбранные задачи")

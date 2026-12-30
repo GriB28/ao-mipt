@@ -710,14 +710,21 @@ def _safe_back(request, url):
 
 @login_required
 def problem_manage(request):
-    """Список задач, которые человек вправе редактировать."""
+    """Список задач пользователя: свои, расшаренные для проверки, или все для админа."""
     _require_reviewer(request.user)
-    problems = (Problem.objects.editable_by(request.user)
-                .select_related("stage", "created_by")
-                .order_by("stage__order", "number"))
+    problems_qs = (
+        Problem.objects.manageable_by(request.user)
+        .select_related("stage", "created_by")
+        .prefetch_related("reviewers", "reviewers__organizer_profile")
+        .annotate(submission_count=models.Count("submissions", filter=models.Q(submissions__is_latest=True)))
+        .order_by("stage__order", "number")
+    )
+    problems = list(problems_qs)
+    for p in problems:
+        p.can_edit = p.can_be_edited_by(request.user)
     return render(request, "contest/problem_manage.html", {
         "problems": problems,
-        "pending_count": problems.filter(status=Problem.Status.PENDING).count(),
+        "pending_count": sum(1 for p in problems if p.status == Problem.Status.PENDING),
     })
 
 
@@ -725,7 +732,7 @@ def problem_manage(request):
 def problem_new(request):
     """Завести задачу. Она появится у участников только после одобрения."""
     _require_reviewer(request.user)
-    form = ProblemForm(request.POST or None, request.FILES or None)
+    form = ProblemForm(request.POST or None, request.FILES or None, author=request.user)
     if request.method == "POST" and form.is_valid():
         problem = form.save(commit=False)
         problem.created_by = request.user
@@ -738,6 +745,7 @@ def problem_new(request):
         else:
             problem.status = Problem.Status.DRAFT
         problem.save()
+        form.save_m2m()
         new_attachments = form.save_attachments(problem)
         if new_attachments:
             messages.info(request, f"Прикреплено файлов: {len(new_attachments)}.")
@@ -749,7 +757,7 @@ def problem_new(request):
 
 @login_required
 def problem_edit(request, pk):
-    """Правка задачи автором, назначенным проверяющим или администратором.
+    """Правка задачи и списка проверяющих автором или администратором.
 
     Администратор здесь же одобряет задачу или возвращает её автору
     с комментарием — без похода в Django-админку.
@@ -781,6 +789,7 @@ def problem_edit(request, pk):
             # иначе она так и останется помеченной как отклонённая.
             problem.status = Problem.Status.DRAFT
         problem.save()
+        form.save_m2m()
 
         # Обработка удаления отмеченных файлов
         delete_ids = request.POST.getlist("delete_attachments")

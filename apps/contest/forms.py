@@ -143,12 +143,22 @@ class GradeForm(forms.ModelForm):
         return instance
 
 
+class ReviewerChoiceField(forms.ModelMultipleChoiceField):
+    """Отображает ФИО организатора из OrganizerProfile рядом с почтой."""
+
+    def label_from_instance(self, obj):
+        profile = getattr(obj, "organizer_profile", None)
+        if profile and profile.full_name:
+            return f"{profile.full_name} ({obj.email})"
+        return obj.email
+
+
 class ProblemForm(forms.ModelForm):
     """
     Заведение и правка задачи организатором.
 
-    Статуса и проверяющих здесь нет намеренно: одобряет задачу и назначает
-    дополнительных проверяющих администратор, а не автор.
+    Статуса здесь нет намеренно: одобряет задачу администратор, а не автор.
+    Список дополнительных проверяющих могут менять автор задачи и администратор.
 
     Условие — только текстом на странице: PDF не читается на телефоне и
     не ищется. Времени публикации тоже нет: все задачи этапа открываются
@@ -161,10 +171,17 @@ class ProblemForm(forms.ModelForm):
         required=False,
         help_text=f"Любые файлы к задаче любого формата (рисунки, графики, данные в csv/txt, таблицы, код, архивы). До {settings.MAX_UPLOAD_SIZE_MB} МБ на файл. Можно выбрать несколько.",
     )
+    reviewers = ReviewerChoiceField(
+        label="Дополнительные проверяющие",
+        queryset=None,
+        widget=forms.CheckboxSelectMultiple,
+        required=False,
+        help_text="Задача появится у выбранных организаторов в «Моих задачах» со ссылкой на проверку решений (без права редактировать условие).",
+    )
 
     class Meta:
         model = Problem
-        fields = ("stage", "number", "title", "max_score", "statement_html", "figure", "figure_caption")
+        fields = ("stage", "number", "title", "max_score", "statement_html", "figure", "figure_caption", "reviewers")
         widgets = {
             "max_score": forms.NumberInput(attrs={
                 "min": "0",
@@ -177,7 +194,9 @@ class ProblemForm(forms.ModelForm):
             }),
         }
 
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, author=None, **kwargs):
+        from apps.accounts.models import User
+
         super().__init__(*args, **kwargs)
         # Только этапы текущего сезона и без тренировочной песочницы:
         # задачу прошлого сезона организатору заводить незачем, а в
@@ -196,6 +215,20 @@ class ProblemForm(forms.ModelForm):
         self.fields["attachments"].widget.attrs["data-max-mb"] = f"{limit:g}"
         if self.instance and self.instance.pk and self.instance.max_score is not None:
             self.initial["max_score"] = _plain(self.instance.max_score)
+
+        reviewers_qs = (
+            User.objects.filter(role=User.Role.ORGANIZER)
+            .select_related("organizer_profile")
+            .order_by("organizer_profile__last_name", "organizer_profile__first_name", "email")
+        )
+        exclude_id = None
+        if self.instance and self.instance.pk and self.instance.created_by_id:
+            exclude_id = self.instance.created_by_id
+        elif author is not None:
+            exclude_id = author.pk
+        if exclude_id:
+            reviewers_qs = reviewers_qs.exclude(pk=exclude_id)
+        self.fields["reviewers"].queryset = reviewers_qs
 
     def clean_max_score(self):
         max_score = self.cleaned_data.get("max_score")
