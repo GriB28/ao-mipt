@@ -1534,23 +1534,46 @@ class ProblemSharingTest(TestCase):
             "statement_html": "<p>Условие.</p>",
         } | extra
 
-    def test_author_shares_problem_via_edit_form(self):
+    def test_author_toggles_reviewer_instantly_via_ajax(self):
+        import json
+
         self.client.force_login(self.author)
         edit_url = reverse("contest:problem_edit", args=[self.problem.pk])
+        toggle_url = reverse("contest:problem_toggle_reviewer", args=[self.problem.pk])
+
         page = self.client.get(edit_url)
         self.assertContains(page, "Петров Пётр (shared_org@e.ru)")
-        # Автор не предлагается как дополнительный проверяющий своей же задачи.
-        self.assertNotIn(self.author, page.context["form"].fields["reviewers"].queryset)
-        # Админ и участник тоже не входят в список.
-        self.assertNotIn(self.admin, page.context["form"].fields["reviewers"].queryset)
-        self.assertNotIn(self.participant, page.context["form"].fields["reviewers"].queryset)
+        self.assertContains(page, toggle_url)
+        self.assertNotIn("reviewers", page.context["form"].fields)
+        candidate_ids = [c["user"].pk for c in page.context["reviewer_candidates"]]
+        # Автор, админ и участник не предлагаются в списке.
+        self.assertNotIn(self.author.pk, candidate_ids)
+        self.assertNotIn(self.admin.pk, candidate_ids)
+        self.assertNotIn(self.participant.pk, candidate_ids)
 
-        resp = self.client.post(edit_url, self._edit_payload(reviewers=[self.shared_org.pk]))
-        self.assertRedirects(resp, edit_url)
+        # Выдаём доступ мгновенно.
+        resp = self.client.post(
+            toggle_url,
+            data=json.dumps({"reviewer_id": self.shared_org.pk, "assigned": True}),
+            content_type="application/json",
+        )
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.json()["count"], 1)
         self.assertEqual(list(self.problem.reviewers.all()), [self.shared_org])
 
-        # Повторное сохранение без галочек снимает доступ.
-        self.client.post(edit_url, self._edit_payload())
+        # Сохранение основной формы НЕ сбрасывает назначенных проверяющих.
+        save_resp = self.client.post(edit_url, self._edit_payload(title="Новое название"))
+        self.assertRedirects(save_resp, edit_url)
+        self.assertEqual(list(self.problem.reviewers.all()), [self.shared_org])
+
+        # Снимаем доступ мгновенно.
+        resp = self.client.post(
+            toggle_url,
+            data=json.dumps({"reviewer_id": self.shared_org.pk, "assigned": False}),
+            content_type="application/json",
+        )
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.json()["count"], 0)
         self.assertFalse(self.problem.reviewers.exists())
 
     def test_author_shares_problem_on_creation(self):
@@ -1566,15 +1589,34 @@ class ProblemSharingTest(TestCase):
         self.assertRedirects(resp, reverse("contest:problem_edit", args=[created.pk]))
         self.assertEqual(list(created.reviewers.all()), [self.shared_org])
 
-    def test_cannot_assign_participant_or_admin_as_reviewer(self):
+    def test_cannot_assign_participant_or_admin_or_author_via_toggle(self):
+        import json
+
         self.client.force_login(self.author)
-        edit_url = reverse("contest:problem_edit", args=[self.problem.pk])
+        toggle_url = reverse("contest:problem_toggle_reviewer", args=[self.problem.pk])
         for bad_user in (self.participant, self.admin, self.author):
             with self.subTest(bad_user=bad_user.email):
-                self.client.post(edit_url, self._edit_payload(reviewers=[bad_user.pk]))
+                resp = self.client.post(
+                    toggle_url,
+                    data=json.dumps({"reviewer_id": bad_user.pk, "assigned": True}),
+                    content_type="application/json",
+                )
+                self.assertEqual(resp.status_code, 400)
                 self.assertFalse(self.problem.reviewers.exists())
 
+        # Некорректный payload тоже отклоняется.
+        resp = self.client.post(toggle_url, data="not-json", content_type="application/json")
+        self.assertEqual(resp.status_code, 400)
+        resp = self.client.post(
+            toggle_url,
+            data=json.dumps({"reviewer_id": self.shared_org.pk, "assigned": "maybe"}),
+            content_type="application/json",
+        )
+        self.assertEqual(resp.status_code, 400)
+
     def test_shared_organizer_sees_problem_in_manage_with_review_only_access(self):
+        import json
+
         self.problem.reviewers.add(self.shared_org)
 
         # Расшаренный организатор видит задачу в «Моих задачах» со ссылкой на проверку, но без правки.
@@ -1592,12 +1634,22 @@ class ProblemSharingTest(TestCase):
         self.assertNotContains(detail_resp, reverse("contest:problem_edit", args=[self.problem.pk]))
         self.assertContains(detail_resp, f"{reverse('contest:review_list')}?problem={self.problem.pk}")
 
-        # Редактирование и удаление вложений закрыты (404).
+        # Редактирование и управление проверяющими закрыты (404).
         edit_url = reverse("contest:problem_edit", args=[self.problem.pk])
+        toggle_url = reverse("contest:problem_toggle_reviewer", args=[self.problem.pk])
         self.assertEqual(self.client.get(edit_url).status_code, 404)
         self.assertEqual(self.client.post(edit_url, self._edit_payload(title="Взлом")).status_code, 404)
+        self.assertEqual(
+            self.client.post(
+                toggle_url,
+                data=json.dumps({"reviewer_id": self.other_org.pk, "assigned": True}),
+                content_type="application/json",
+            ).status_code,
+            404,
+        )
         self.problem.refresh_from_db()
         self.assertEqual(self.problem.title, "Расшаренная задача")
+        self.assertEqual(list(self.problem.reviewers.all()), [self.shared_org])
 
         # Проверка решений доступна.
         self.assertEqual(self.client.get(reverse("contest:review_detail", args=[self.submission.pk])).status_code, 200)
@@ -1618,10 +1670,17 @@ class ProblemSharingTest(TestCase):
         self.assertEqual(self.client.get(reverse("contest:review_detail", args=[self.submission.pk])).status_code, 200)
 
     def test_admin_can_share_on_site_and_in_django_admin(self):
-        # На сайте
+        import json
+
+        # На сайте (мгновенный toggle)
         self.client.force_login(self.admin)
-        edit_url = reverse("contest:problem_edit", args=[self.problem.pk])
-        self.client.post(edit_url, self._edit_payload(reviewers=[self.shared_org.pk]))
+        toggle_url = reverse("contest:problem_toggle_reviewer", args=[self.problem.pk])
+        resp = self.client.post(
+            toggle_url,
+            data=json.dumps({"reviewer_id": self.shared_org.pk, "assigned": True}),
+            content_type="application/json",
+        )
+        self.assertEqual(resp.status_code, 200)
         self.assertEqual(list(self.problem.reviewers.all()), [self.shared_org])
 
         # В Django-админке
@@ -1640,6 +1699,68 @@ class ProblemSharingTest(TestCase):
         self.assertContains(resp, "Проверяющие")
         self.assertContains(resp, reverse("contest:problem_edit", args=[self.problem.pk]))
         self.assertContains(resp, f"{reverse('contest:review_list')}?problem={self.problem.pk}")
+
+    def test_manage_filters_to_active_season_and_current_online_stage(self):
+        now = timezone.now()
+        # Очный этап текущего сезона
+        offline_stage = Stage.objects.create(
+            season=self.season, kind=Stage.Kind.OFFLINE, slug="offline-current",
+            title="Очный этап", order=1,
+            starts_at=now - timedelta(days=1), ends_at=now + timedelta(days=5),
+            is_published=True,
+        )
+        Problem.objects.create(
+            stage=offline_stage, number="1.1", title="Очная задача",
+            status=Problem.Status.APPROVED, created_by=self.author,
+        )
+        # Тренировочный этап текущего сезона
+        practice_stage = Stage.objects.create(
+            season=self.season, kind=Stage.Kind.ONLINE, slug="practice-current",
+            title="Тренировочный этап", order=99,
+            starts_at=now - timedelta(days=1), ends_at=now + timedelta(days=5),
+            is_published=True, is_practice=True,
+        )
+        Problem.objects.create(
+            stage=practice_stage, number="0", title="Песочница",
+            status=Problem.Status.APPROVED, created_by=self.author,
+        )
+        # Другой (будущий) онлайн-этап текущего сезона
+        future_online = Stage.objects.create(
+            season=self.season, kind=Stage.Kind.ONLINE, slug="online-future",
+            title="Будущий онлайн-этап", order=2,
+            starts_at=now + timedelta(days=30), ends_at=now + timedelta(days=40),
+            is_published=True,
+        )
+        Problem.objects.create(
+            stage=future_online, number="1", title="Задача будущего этапа",
+            status=Problem.Status.APPROVED, created_by=self.author,
+        )
+        # Неактивный (прошлый) сезон
+        old_season = Season.objects.create(
+            year=2025, slug="old-2025", title="Сезон 2025", is_active=False, is_published=True,
+        )
+        old_online = Stage.objects.create(
+            season=old_season, kind=Stage.Kind.ONLINE, slug="online-old",
+            title="Старый онлайн-этап", order=1,
+            starts_at=now - timedelta(days=365), ends_at=now - timedelta(days=360),
+            is_published=True,
+        )
+        Problem.objects.create(
+            stage=old_online, number="1", title="Задача прошлого сезона",
+            status=Problem.Status.APPROVED, created_by=self.author,
+        )
+
+        for user in (self.author, self.admin):
+            with self.subTest(user=user.email):
+                self.client.force_login(user)
+                resp = self.client.get(reverse("contest:problem_manage"))
+                self.assertEqual(resp.status_code, 200)
+                self.assertContains(resp, "Расшаренная задача")
+                self.assertNotContains(resp, "Очная задача")
+                self.assertNotContains(resp, "Песочница")
+                self.assertNotContains(resp, "Задача будущего этапа")
+                self.assertNotContains(resp, "Задача прошлого сезона")
+
 
 
 
