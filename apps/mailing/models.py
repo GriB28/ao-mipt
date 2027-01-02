@@ -32,6 +32,7 @@ class Newsletter(TimeStampedModel):
         VENUE_NOT_BOOKED = "venue_not_booked", "Завершившие регистрацию, но не выбравшие площадку"
         VENUE_PARTICIPANTS = "venue", "Записавшиеся на выбранную площадку"
         VENUE_ORGANIZERS = "venue_organizers", "Организаторы выбранной площадки"
+        QUALIFYING_THRESHOLD = "qualifying_threshold", "Прошедшие по порогу баллов (очный и/или дистанционный этап)"
         ORGANIZERS = "organizers", "Все организаторы"
         ADMINS = "admins", "Администраторы"
 
@@ -56,6 +57,16 @@ class Newsletter(TimeStampedModel):
     venue = models.ForeignKey("venues.Venue", on_delete=models.CASCADE, null=True, blank=True,
                               related_name="newsletters", verbose_name="площадка",
                               help_text="Нужна для рассылки по одной площадке.")
+    offline_min_score = models.DecimalField(
+        "порог очного этапа",
+        max_digits=7, decimal_places=2, null=True, blank=True,
+        help_text="Минимальная сумма баллов на очном отборочном этапе (включительно). Пусто — не учитывать.",
+    )
+    online_min_score = models.DecimalField(
+        "порог дистанционного этапа",
+        max_digits=7, decimal_places=2, null=True, blank=True,
+        help_text="Минимальная сумма баллов на дистанционном отборочном этапе (включительно). Пусто — не учитывать.",
+    )
 
     status = models.CharField("статус", max_length=10, choices=Status.choices, default=Status.DRAFT)
     created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL,
@@ -71,6 +82,63 @@ class Newsletter(TimeStampedModel):
 
     def __str__(self):
         return self.subject
+
+    def get_threshold_breakdown(self):
+        """Разбивка прошедших по порогу для очного и дистанционного отбора (сезон обязателен).
+
+        Возвращает словарь с множествами user_id:
+          offline_ids, online_ids, both_ids, total_ids.
+        Учитываются только активные участники с отборочного этапа (order=1, is_practice=False),
+        без пропущенных задач (is_skipped=False) и без пустых (непроверенных) баллов.
+        """
+        from django.contrib.auth import get_user_model
+
+        from apps.contest.models import Score
+        from apps.contest.scoring import total as scoring_total
+        from apps.seasons.models import Stage
+
+        empty = {"offline_ids": set(), "online_ids": set(), "both_ids": set(), "total_ids": set()}
+        if not self.season or (self.offline_min_score is None and self.online_min_score is None):
+            return empty
+
+        User = get_user_model()
+        active_participants = set(
+            User.objects.filter(is_active=True, role=User.Role.PARTICIPANT)
+            .exclude(email="")
+            .values_list("pk", flat=True)
+        )
+        if not active_participants:
+            return empty
+
+        def _passed_ids(kind, threshold):
+            if threshold is None:
+                return set()
+            scores = (
+                Score.objects.filter(
+                    registration__season=self.season,
+                    registration__user_id__in=active_participants,
+                    problem__stage__season=self.season,
+                    problem__stage__kind=kind,
+                    problem__stage__is_practice=False,
+                    problem__stage__order=1,
+                    is_skipped=False,
+                    points__isnull=False,
+                )
+                .select_related("registration", "problem")
+            )
+            by_user = {}
+            for s in scores:
+                by_user.setdefault(s.registration.user_id, []).append((s.problem, s.points))
+            return {uid for uid, pairs in by_user.items() if scoring_total(pairs) >= threshold}
+
+        offline_ids = _passed_ids(Stage.Kind.OFFLINE, self.offline_min_score)
+        online_ids = _passed_ids(Stage.Kind.ONLINE, self.online_min_score)
+        return {
+            "offline_ids": offline_ids,
+            "online_ids": online_ids,
+            "both_ids": offline_ids & online_ids,
+            "total_ids": offline_ids | online_ids,
+        }
 
     def get_recipients(self):
         """Кому уйдёт письмо. Возвращает QuerySet пользователей."""
@@ -178,6 +246,11 @@ class Newsletter(TimeStampedModel):
                 .exclude(latest_consent_status=ConsentDocument.Status.OUTDATED)
                 .exclude(id__in=booked_user_ids)
             )
+        if self.audience == a.QUALIFYING_THRESHOLD:
+            breakdown = self.get_threshold_breakdown()
+            if not breakdown["total_ids"]:
+                return base.none()
+            return base.filter(role=User.Role.PARTICIPANT, id__in=breakdown["total_ids"]).distinct()
         return base.none()
 
     @property
