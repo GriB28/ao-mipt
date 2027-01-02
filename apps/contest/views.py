@@ -37,8 +37,24 @@ from .scoring import (
 
 
 def _online_stage(season):
-    """Дистанционный тур, который показываем на вкладке."""
-    return Stage.objects.current_or_next(season, Stage.Kind.ONLINE)
+    """Первый дистанционный отборочный этап для страницы /online/.
+
+    Второй тур (otbor-2, прокторинг на внешней платформе) живёт на своей
+    отдельной странице /second/, поэтому /online/ никогда не должен на него
+    переключаться — даже после завершения первого отборочного этапа.
+    """
+    if season is None:
+        return None
+    base = season.stages.real().filter(kind=Stage.Kind.ONLINE, is_published=True)
+    first = base.filter(slug="otbor-1").first()
+    if first:
+        return first
+    local = base.exclude(slug="otbor-2").filter(platform_url="", requires_proctoring=False)
+    now = timezone.now()
+    return (
+        local.filter(starts_at__lte=now).order_by("-starts_at").first()
+        or local.order_by("starts_at").first()
+    )
 
 
 def _twin_stage(stage, kind):

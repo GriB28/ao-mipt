@@ -1866,6 +1866,61 @@ class OnlineTabsAndExportTest(TestCase):
         self.assertContains(self.client.get(reverse("contest:my_submissions")), "аннулировано")
         self.assertContains(self.client.get(reverse("contest:problem_detail", args=[self.p1.pk])), "аннулировано")
 
+    def test_online_page_stays_on_first_qualifying_stage_after_it_ends(self):
+        now = timezone.now()
+        otbor1 = Stage.objects.create(
+            season=self.season,
+            kind=Stage.Kind.ONLINE,
+            slug="otbor-1",
+            title="Дистанционный этап",
+            order=1,
+            starts_at=now - timedelta(days=30),
+            ends_at=now - timedelta(days=1),
+            is_published=True,
+        )
+        otbor2 = Stage.objects.create(
+            season=self.season,
+            kind=Stage.Kind.ONLINE,
+            slug="otbor-2",
+            title="Второй тур",
+            order=2,
+            platform_url="https://exams.mipt.ru",
+            requires_proctoring=True,
+            starts_at=now - timedelta(hours=1),
+            ends_at=now + timedelta(days=10),
+            is_published=True,
+        )
+        Problem.objects.create(
+            stage=otbor1, number="1", title="Задача первого отбора",
+            status=Problem.Status.APPROVED, created_by=self.author,
+        )
+        Problem.objects.create(
+            stage=otbor2, number="1", title="Задача второго тура",
+            status=Problem.Status.APPROVED, created_by=self.author,
+        )
+
+        # /online/ остаётся на otbor-1 даже после дедлайна, когда уже идёт otbor-2.
+        self.client.force_login(self.author)
+        online_resp = self.client.get(reverse("contest:problem_list"))
+        self.assertEqual(online_resp.status_code, 200)
+        self.assertEqual(online_resp.context["stage"], otbor1)
+        self.assertContains(online_resp, "Дистанционный этап")
+        self.assertNotContains(online_resp, "Второй тур")
+
+        manage_resp = self.client.get(f"{reverse('contest:problem_list')}?tab=manage")
+        self.assertContains(manage_resp, "Задача первого отбора")
+        self.assertNotContains(manage_resp, "Задача второго тура")
+
+        grading_resp = self.client.get(f"{reverse('contest:problem_list')}?tab=grading")
+        self.assertEqual(grading_resp.context["stage"], otbor1)
+
+        # /second/ по-прежнему отдаёт otbor-2.
+        second_resp = self.client.get(reverse("seasons:second_round"))
+        self.assertEqual(second_resp.status_code, 200)
+        self.assertEqual(second_resp.context["stage"], otbor2)
+        self.assertContains(second_resp, "Второй тур")
+
+
 
 
 
