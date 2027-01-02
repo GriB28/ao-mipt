@@ -300,6 +300,10 @@ a { color: var(--text-link); }
 /* --- Таблицы ------------------------------------------------------------- */
 
 table { width: 100%; border-collapse: collapse; margin: var(--space-4) 0; }
+.table-fit { max-width: var(--content-width); }
+.table-fit th:first-child,
+.table-fit td:first-child,
+.table-fit .cell-num { white-space: nowrap; }
 th, td {
   text-align: left;
   padding: var(--space-3);
