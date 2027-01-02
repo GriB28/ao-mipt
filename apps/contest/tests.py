@@ -278,11 +278,15 @@ class ReviewGradingTest(TestCase):
         self.assertIn(link, self.client.get(queue).content.decode())
 
     def test_score_is_hidden_until_results_are_published(self):
-        """Пока ведомость заполняется, баллы участникам показывать нельзя."""
-        self._grade()
+        """Пока ведомость заполняется, баллы, статус и комментарии участникам показывать нельзя."""
+        self._grade(comment="Скрытый комментарий")
         self.client.force_login(self.kid)
         html = self.client.get(reverse("contest:my_submissions")).content.decode()
-        self.assertIn("скоро", html)
+        self.assertNotIn("скоро", html)
+        self.assertNotIn("Проверено", html)
+        self.assertNotIn("Скрытый комментарий", html)
+        self.assertNotIn(">7<", html)
+        self.assertNotIn("<td>7</td>", html)
 
     def test_participant_sees_the_score_after_publication(self):
         self._grade()
@@ -713,7 +717,8 @@ class LastSubmissionTest(TestCase):
         self.assertIn("Ваше последнее решение", html)
         self.assertIn("reshenie.pdf", html)
         self.assertIn("42 км/с", html)
-        self.assertIn("ждёт проверки", html)
+        self.assertNotIn("ждёт проверки", html)
+        self.assertIn("после публикации результатов", html)
 
     def test_older_attempts_go_to_history(self):
         self._send("pervoe.pdf")
@@ -730,12 +735,18 @@ class LastSubmissionTest(TestCase):
                              status=Grade.Status.GRADED)
         html = self._page()
         self.assertNotIn("Нет рисунка орбиты", html)
-        self.assertIn("Балл появится", html)
+        self.assertNotIn("Балл появится", html)
+        self.assertNotIn("<strong>Балл:</strong>", html)
+        self.assertNotIn("проверено", html)
+        self.assertNotIn("проверяется", html)
+        self.assertNotIn("ждёт проверки", html)
 
         self.stage.results_published = True
         self.stage.save()
         html = self._page()
         self.assertIn("Нет рисунка орбиты", html)
+        self.assertIn("<strong>Балл:</strong> 7", html)
+        self.assertIn("проверено", html)
 
     def test_owner_can_open_the_file(self):
         self._send()
@@ -1855,16 +1866,34 @@ class OnlineTabsAndExportTest(TestCase):
         ]
         self.assertTrue(any(rgb and rgb.endswith("FCE8E6") for rgb in annulled_fills))
 
-        # До публикации результатов участник видит «проверено», а не «аннулировано».
+        # До публикации результатов участник НЕ видит статус («аннулировано» или «проверено»), балл и комментарий.
         self.client.force_login(self.kid1)
-        self.assertNotContains(self.client.get(reverse("contest:my_submissions")), "аннулировано")
-        self.assertNotContains(self.client.get(reverse("contest:problem_detail", args=[self.p1.pk])), "аннулировано")
+        my_resp = self.client.get(reverse("contest:my_submissions"))
+        prob_resp = self.client.get(reverse("contest:problem_detail", args=[self.p1.pk]))
+        list_resp = self.client.get(reverse("contest:problem_list"))
+        self.assertNotContains(my_resp, "аннулировано")
+        self.assertNotContains(my_resp, "Проверено")
+        self.assertNotContains(my_resp, "row-annulled")
+        self.assertNotContains(prob_resp, "аннулировано")
+        self.assertNotContains(prob_resp, "проверено")
+        self.assertNotContains(prob_resp, "Списано")
+        self.assertNotContains(list_resp, "<th>Балл</th>")
+        self.assertNotContains(list_resp, "аннулировано")
+        self.assertNotContains(list_resp, "row-annulled")
 
-        # После публикации результатов участник видит «аннулировано».
+        # После публикации результатов участник видит баллы, статус «аннулировано», комментарий и красную подсветку строки.
         self.stage.results_published = True
         self.stage.save(update_fields=["results_published"])
-        self.assertContains(self.client.get(reverse("contest:my_submissions")), "аннулировано")
-        self.assertContains(self.client.get(reverse("contest:problem_detail", args=[self.p1.pk])), "аннулировано")
+        my_pub = self.client.get(reverse("contest:my_submissions"))
+        prob_pub = self.client.get(reverse("contest:problem_detail", args=[self.p1.pk]))
+        list_pub = self.client.get(reverse("contest:problem_list"))
+        self.assertContains(my_pub, "аннулировано")
+        self.assertContains(my_pub, "row-annulled")
+        self.assertContains(prob_pub, "аннулировано")
+        self.assertContains(prob_pub, "Списано")
+        self.assertContains(list_pub, "Балл")
+        self.assertContains(list_pub, "аннулировано")
+        self.assertContains(list_pub, "row-annulled")
 
     def test_online_page_stays_on_first_qualifying_stage_after_it_ends(self):
         now = timezone.now()
