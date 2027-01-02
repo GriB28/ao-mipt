@@ -359,3 +359,200 @@ class NewsletterSendingTest(TestCase):
             self.assertEqual(len(message.to), 1)
             self.assertFalse(message.cc)
             self.assertFalse(message.bcc)
+
+
+class QualifyingThresholdNewsletterTest(TestCase):
+    """Рассылка по порогам очного и/или дистанционного отбора (без дублей)."""
+
+    def setUp(self):
+        from apps.contest.models import Score
+
+        now = timezone.now()
+        self.season = Season.objects.create(
+            year=2031, slug="qual-2031", title="Сезон 2031", is_active=True, is_published=True,
+        )
+        self.offline_stage = Stage.objects.create(
+            season=self.season, kind=Stage.Kind.OFFLINE, slug="ochny", title="Очный этап",
+            order=1, starts_at=now - timedelta(days=30), ends_at=now - timedelta(days=20), is_published=True,
+        )
+        self.online_stage = Stage.objects.create(
+            season=self.season, kind=Stage.Kind.ONLINE, slug="otbor-1", title="Дистанционный этап",
+            order=1, starts_at=now - timedelta(days=20), ends_at=now - timedelta(days=1), is_published=True,
+        )
+        self.practice_stage = Stage.objects.create(
+            season=self.season, kind=Stage.Kind.ONLINE, slug="trenirovka", title="Песочница",
+            order=99, starts_at=now - timedelta(days=50), ends_at=now + timedelta(days=50),
+            is_published=True, is_practice=True,
+        )
+        self.second_stage = Stage.objects.create(
+            season=self.season, kind=Stage.Kind.ONLINE, slug="otbor-2", title="Второй тур",
+            order=2, starts_at=now + timedelta(days=10), ends_at=now + timedelta(days=20), is_published=True,
+        )
+        self.final_stage = Stage.objects.create(
+            season=self.season, kind=Stage.Kind.OFFLINE, slug="final", title="Финал",
+            order=3, starts_at=now + timedelta(days=40), ends_at=now + timedelta(days=45), is_published=True,
+        )
+
+        self.p_off = Problem.objects.create(stage=self.offline_stage, number="1.1", title="О1", status=Problem.Status.APPROVED)
+        self.p_off_skip = Problem.objects.create(stage=self.offline_stage, number="2.1", title="О2", status=Problem.Status.APPROVED)
+        self.p_on = Problem.objects.create(stage=self.online_stage, number="1", title="Д1", status=Problem.Status.APPROVED)
+        self.p_prac = Problem.objects.create(stage=self.practice_stage, number="1", title="П1", status=Problem.Status.APPROVED)
+        self.p_sec = Problem.objects.create(stage=self.second_stage, number="1", title="В1", status=Problem.Status.APPROVED)
+        self.p_fin = Problem.objects.create(stage=self.final_stage, number="1", title="Ф1", status=Problem.Status.APPROVED)
+
+        self.admin = User.objects.create_superuser("adm_mail@e.ru", "pass12345")
+        self.org = User.objects.create_user("org_mail@e.ru", "pass12345", role=User.Role.ORGANIZER)
+
+        self.u_off = self._make_user("off@e.ru")
+        self.u_on = self._make_user("on@e.ru")
+        self.u_both = self._make_user("both@e.ru")
+        self.u_low = self._make_user("low@e.ru")
+        self.u_inactive = self._make_user("inactive@e.ru", is_active=False)
+
+        # u_off: очный 40 (точно на пороге), дистанционный 10
+        Score.objects.create(registration=self._reg(self.u_off), problem=self.p_off, points=Decimal("40"))
+        Score.objects.create(registration=self._reg(self.u_off), problem=self.p_on, points=Decimal("10"))
+        # u_on: очный 10 (+ пропущенная 99 — не должна считаться), дистанционный 55.5
+        Score.objects.create(registration=self._reg(self.u_on), problem=self.p_off, points=Decimal("10"))
+        Score.objects.create(registration=self._reg(self.u_on), problem=self.p_off_skip, points=Decimal("99"), is_skipped=True)
+        Score.objects.create(registration=self._reg(self.u_on), problem=self.p_on, points=Decimal("55.5"))
+        # u_both: проходит оба (очный 50, дистанционный 60)
+        Score.objects.create(registration=self._reg(self.u_both), problem=self.p_off, points=Decimal("50"))
+        Score.objects.create(registration=self._reg(self.u_both), problem=self.p_on, points=Decimal("60"))
+        # u_low: не проходит отбор, но имеет огромные баллы в песочнице/втором туре/финале (не считаются!)
+        Score.objects.create(registration=self._reg(self.u_low), problem=self.p_off, points=Decimal("5"))
+        Score.objects.create(registration=self._reg(self.u_low), problem=self.p_on, points=Decimal("5"))
+        Score.objects.create(registration=self._reg(self.u_low), problem=self.p_prac, points=Decimal("100"))
+        Score.objects.create(registration=self._reg(self.u_low), problem=self.p_sec, points=Decimal("100"))
+        Score.objects.create(registration=self._reg(self.u_low), problem=self.p_fin, points=Decimal("100"))
+        # u_inactive: проходит, но деактивирован
+        Score.objects.create(registration=self._reg(self.u_inactive), problem=self.p_off, points=Decimal("90"))
+        # org: даже с баллами не попадает
+        Score.objects.create(registration=self._reg(self.org), problem=self.p_off, points=Decimal("90"))
+
+    def _make_user(self, email, is_active=True):
+        u = User.objects.create_user(email, "pass12345", is_active=is_active)
+        ParticipantProfile.objects.create(user=u, last_name="Т", first_name="И")
+        return u
+
+    def _reg(self, user):
+        reg, _ = Registration.objects.get_or_create(user=user, season=self.season)
+        return reg
+
+    def test_union_without_duplicates_and_exact_boundary(self):
+        n = Newsletter.objects.create(
+            subject="Приглашение",
+            body="Здравствуйте!",
+            audience=Newsletter.Audience.QUALIFYING_THRESHOLD,
+            season=self.season,
+            offline_min_score=Decimal("40"),
+            online_min_score=Decimal("55.5"),
+        )
+        breakdown = n.get_threshold_breakdown()
+        self.assertEqual(breakdown["offline_ids"], {self.u_off.pk, self.u_both.pk})
+        self.assertEqual(breakdown["online_ids"], {self.u_on.pk, self.u_both.pk})
+        self.assertEqual(breakdown["both_ids"], {self.u_both.pk})
+        self.assertEqual(
+            set(n.get_recipients().values_list("email", flat=True)),
+            {"off@e.ru", "on@e.ru", "both@e.ru"},
+        )
+        # При постановке в очередь u_both получает ровно одно письмо.
+        self.assertEqual(queue_newsletter(n), 3)
+        self.assertEqual(Delivery.objects.filter(newsletter=n, user=self.u_both).count(), 1)
+        stats = send_pending()
+        self.assertEqual(stats["sent"], 3)
+        self.assertEqual(len(mail.outbox), 3)
+
+    def test_single_threshold_only(self):
+        n_off = Newsletter.objects.create(
+            subject="Только очный", body="b",
+            audience=Newsletter.Audience.QUALIFYING_THRESHOLD,
+            season=self.season, offline_min_score=Decimal("40"), online_min_score=None,
+        )
+        self.assertEqual(set(n_off.get_recipients().values_list("email", flat=True)), {"off@e.ru", "both@e.ru"})
+
+        n_on = Newsletter.objects.create(
+            subject="Только онлайн", body="b",
+            audience=Newsletter.Audience.QUALIFYING_THRESHOLD,
+            season=self.season, offline_min_score=None, online_min_score=Decimal("55.5"),
+        )
+        self.assertEqual(set(n_on.get_recipients().values_list("email", flat=True)), {"on@e.ru", "both@e.ru"})
+
+    def test_interactive_preview_endpoint_and_admin_pages(self):
+        from django.urls import reverse
+
+        preview_url = reverse("admin:mailing_newsletter_preview_recipients")
+
+        # Организатор не имеет доступа к админскому endpoint.
+        self.client.force_login(self.org)
+        self.assertIn(self.client.get(preview_url).status_code, (302, 403))
+
+        self.client.force_login(self.admin)
+        # Интерактивный расчёт по обоим порогам (с запятой в дробном числе).
+        resp = self.client.get(preview_url, {
+            "audience": Newsletter.Audience.QUALIFYING_THRESHOLD,
+            "season": self.season.pk,
+            "offline_min_score": "40",
+            "online_min_score": "55,5",
+        })
+        self.assertEqual(resp.status_code, 200)
+        cache_control = resp.get("Cache-Control", "")
+        self.assertIn("private", cache_control)
+        self.assertIn("no-store", cache_control)
+        data = resp.json()
+        self.assertEqual(data["count"], 3)
+        self.assertEqual(data["offline_count"], 2)
+        self.assertEqual(data["online_count"], 2)
+        self.assertEqual(data["both_count"], 1)
+
+        # Отрицательный или некорректный порог -> 400.
+        self.assertEqual(
+            self.client.get(preview_url, {
+                "audience": Newsletter.Audience.QUALIFYING_THRESHOLD,
+                "season": self.season.pk,
+                "offline_min_score": "-5",
+            }).status_code,
+            400,
+        )
+
+        # Страница создания и подтверждения отправки содержат пороги и разбивку.
+        from django.utils.html import escapejs
+
+        add_page = self.client.get(reverse("admin:mailing_newsletter_add"))
+        self.assertEqual(add_page.status_code, 200)
+        self.assertContains(add_page, escapejs(preview_url))
+        self.assertContains(add_page, "id_offline_min_score")
+        self.assertContains(add_page, "id_online_min_score")
+
+        n = Newsletter.objects.create(
+            subject="Второй тур", body="Привет!",
+            audience=Newsletter.Audience.QUALIFYING_THRESHOLD,
+            season=self.season,
+            offline_min_score=Decimal("40"),
+            online_min_score=Decimal("55.5"),
+        )
+        confirm = self.client.get(reverse("admin:mailing_newsletter_send", args=[n.pk]))
+        self.assertEqual(confirm.status_code, 200)
+        self.assertContains(confirm, "очный ≥ 40")
+        self.assertContains(confirm, "дистанционный ≥ 55.5")
+        self.assertContains(confirm, "оба (учтены один раз): 1")
+
+    def test_form_validation_requires_season_and_threshold(self):
+        from apps.mailing.admin import NewsletterAdminForm
+
+        form_no_thresh = NewsletterAdminForm(data={
+            "subject": "t", "body": "b",
+            "audience": Newsletter.Audience.QUALIFYING_THRESHOLD,
+            "season": self.season.pk,
+        })
+        self.assertFalse(form_no_thresh.is_valid())
+        self.assertIn("offline_min_score", form_no_thresh.errors)
+
+        form_no_season = NewsletterAdminForm(data={
+            "subject": "t", "body": "b",
+            "audience": Newsletter.Audience.QUALIFYING_THRESHOLD,
+            "offline_min_score": "10",
+        })
+        self.assertFalse(form_no_season.is_valid())
+        self.assertIn("season", form_no_season.errors)
+
