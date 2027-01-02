@@ -59,16 +59,14 @@
       {% comment %}
         Порядок: новости, затем этапы по ходу олимпиады, затем материалы.
         «Очный тур» и «Дистанционный тур» рядом намеренно — это два
-        формата одного отбора.
-
-        Второго тура и финала здесь нет: на них ведёт схема на главной,
-        и в меню они только удлиняли бы строку. Страницы при этом живут
-        по своим адресам /second/ и /final/.
+        формата одного отбора, за ними — «Второй тур».
+        Финала здесь нет: на него ведёт схема на главной (/final/).
       {% endcomment %}
       {% with p=request.path %}
       <a href="{% url 'content:news_list' %}"{% if p|slice:":6" == "/news/" %} aria-current="page"{% endif %}>Новости</a>
       <a href="{% url 'venues:map' %}"{% if p|slice:":9" == "/offline/" %} aria-current="page"{% endif %}>Очный тур</a>
       <a href="{% url 'contest:problem_list' %}"{% if p|slice:":8" == "/online/" %} aria-current="page"{% endif %}>Дистанционный тур</a>
+      <a href="{% url 'seasons:second_round' %}"{% if p|slice:":8" == "/second/" %} aria-current="page"{% endif %}>Второй тур</a>
       <a href="{% url 'content:lecture_list' %}"{% if p|slice:":10" == "/lectures/" %} aria-current="page"{% endif %}>Лекции</a>
       <a href="{% url 'content:problem_archive' %}"{% if p|slice:":10" == "/problems/" %} aria-current="page"{% endif %}>Архив</a>
       {% endwith %}

@@ -1905,7 +1905,8 @@ class OnlineTabsAndExportTest(TestCase):
         self.assertEqual(online_resp.status_code, 200)
         self.assertEqual(online_resp.context["stage"], otbor1)
         self.assertContains(online_resp, "Дистанционный этап")
-        self.assertNotContains(online_resp, "Второй тур")
+        self.assertNotContains(online_resp, "exams.mipt.ru")
+        self.assertContains(online_resp, f'href="{reverse("seasons:second_round")}"')
 
         manage_resp = self.client.get(f"{reverse('contest:problem_list')}?tab=manage")
         self.assertContains(manage_resp, "Задача первого отбора")
