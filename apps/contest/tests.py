@@ -1298,7 +1298,7 @@ class OnlineReviewMatrixTests(TestCase):
         )
         self.assertEqual(resp.status_code, 200)
         content = resp.content.decode()
-        self.assertIn("Сохранено оценок: 1", content)
+        self.assertIn("Сохранено оценок и данных: 1.", content)
         grade = Grade.objects.get(submission=self.sub1_1)
         self.assertEqual(grade.score, Decimal("8"))
 
@@ -1333,7 +1333,7 @@ class OnlineReviewMatrixTests(TestCase):
         )
         self.assertEqual(resp.status_code, 200)
         content = resp.content.decode()
-        self.assertIn("Сохранено оценок: 1", content)
+        self.assertIn("Сохранено оценок и данных: 1.", content)
         grade = Grade.objects.get(submission=self.sub1_1)
         self.assertEqual(grade.score, Decimal("0"))
         self.assertTrue(grade.is_dash)
