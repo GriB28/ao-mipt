@@ -73,10 +73,17 @@
       </div>
     {% elif not stage.platform_url and not stage.is_upcoming %}
     <table class="table-fit">
-      <thead><tr><th>№</th><th>Задача</th>{% if not user.is_manager %}<th>Моё решение</th>{% endif %}</tr></thead>
+      <thead>
+        <tr>
+          <th>№</th>
+          <th>Задача</th>
+          {% if not user.is_manager %}<th>Моё решение</th>{% endif %}
+          {% if show_results %}<th class="cell-num">Балл</th>{% endif %}
+        </tr>
+      </thead>
       <tbody>
       {% for problem in problems %}
-        <tr>
+        <tr{% if show_results and problem.is_annulled %} class="row-annulled"{% endif %}>
           <td>{{ problem.number }}</td>
           <td><a href="{% url 'contest:problem_detail' problem.pk %}">{{ problem.title }}</a></td>
           {% if not user.is_manager %}
@@ -89,11 +96,33 @@
             {% endif %}
           </td>
           {% endif %}
+          {% if show_results %}
+          <td class="cell-num">
+            {% if problem.is_annulled %}
+              <span class="badge err">аннулировано</span>
+              {% if problem.my_score_display is not None %}
+                <strong>{{ problem.my_score_display }}</strong>
+              {% endif %}
+            {% elif problem.my_score_display is not None %}
+              <strong>{{ problem.my_score_display }}</strong>
+            {% else %}
+              <span class="muted">—</span>
+            {% endif %}
+          </td>
+          {% endif %}
         </tr>
       {% empty %}
-        <tr><td colspan="3" class="muted"><span class="cell-mascot"><img src="{% static 'img/mascot/face-kowalski.svg' %}" alt="" width="40" height="40">Задачи появятся после начала этапа.</span></td></tr>
+        <tr><td colspan="{% if user.is_manager %}2{% elif show_results %}4{% else %}3{% endif %}" class="muted"><span class="cell-mascot"><img src="{% static 'img/mascot/face-kowalski.svg' %}" alt="" width="40" height="40">Задачи появятся после начала этапа.</span></td></tr>
       {% endfor %}
       </tbody>
+      {% if show_results and problems %}
+      <tfoot>
+        <tr class="table-total">
+          <th colspan="3">Итого</th>
+          <th class="cell-num">{{ stage_total|floatformat:"-2" }}</th>
+        </tr>
+      </tfoot>
+      {% endif %}
     </table>
     {% endif %}
   {% else %}

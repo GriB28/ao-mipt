@@ -76,7 +76,7 @@
           </thead>
           <tbody>
             {% for s in res.scores %}
-              <tr>
+              <tr{% if s.problem_id in annulled_problem_ids %} class="row-annulled"{% endif %}>
                 <td data-label="Задача">
                   {% if res.stage.kind != "offline" and s.problem.is_approved and s.problem.stage.is_published %}
                     <a href="{% url 'contest:problem_detail' s.problem.pk %}">{{ s.problem.number }}. {{ s.problem.title }}</a>
@@ -117,31 +117,37 @@
   <thead><tr><th>Задача</th><th>Отправлено</th><th>Файлы</th><th>Статус</th><th>Балл</th></tr></thead>
   <tbody>
   {% for s in submissions %}
-    <tr>
+    <tr{% if s.problem.stage.results_published and s.grade and s.grade.status == "annulled" %} class="row-annulled"{% endif %}>
       <td data-label="Задача"><a href="{% url 'contest:problem_detail' s.problem.pk %}#my-solution">{{ s.problem }}</a></td>
       <td data-label="Отправлено">{{ s.created_at|date:"d.m.Y H:i" }}{% if s.is_late %} <span class="badge warn">после дедлайна</span>{% endif %}</td>
       <td data-label="Файлы" class="cell-files">
         {% for f in s.files.all %}<a href="{{ f.get_absolute_url }}" target="_blank" rel="noopener">{{ f.filename }}</a>{% if not forloop.last %}<br>{% endif %}{% empty %}—{% endfor %}
       </td>
       <td data-label="Статус">
-        {% if s.grade %}
-          {% if s.grade.status == "annulled" and not s.problem.stage.results_published %}
-            Проверено
-          {% elif s.grade.status == "annulled" %}
-            <span class="badge err">аннулировано</span>
+        {% if s.problem.stage.results_published %}
+          {% if s.grade %}
+            {% if s.grade.status == "annulled" %}
+              <span class="badge err">аннулировано</span>
+            {% else %}
+              {{ s.grade.get_status_display }}
+            {% endif %}
           {% else %}
-            {{ s.grade.get_status_display }}
+            <span class="badge none">не проверено</span>
           {% endif %}
         {% else %}
-          <span class="badge none">не проверено</span>
+          <span class="muted">—</span>
         {% endif %}
       </td>
       <td data-label="Балл">
-        {% if s.problem.stage.results_published and s.grade and s.grade.score is not None %}
-          {{ s.grade.score|floatformat:"-2" }}
-        {% elif s.grade and s.grade.score is not None %}
-          <span class="muted" title="Результаты этапа ещё не опубликованы">скоро</span>
-        {% else %}—{% endif %}
+        {% if s.problem.stage.results_published and s.grade %}
+          {% if s.grade.is_dash %}
+            –
+          {% elif s.grade.score is not None %}
+            {{ s.grade.score|floatformat:"-2" }}
+          {% else %}—{% endif %}
+        {% else %}
+          <span class="muted">—</span>
+        {% endif %}
       </td>
     </tr>
   {% empty %}

@@ -167,15 +167,62 @@ def problem_list(request):
         if stage and request.user.is_authenticated
         else []
     )
+    show_results = bool(
+        request.user.is_authenticated
+        and not is_manager
+        and stage
+        and stage.results_published
+    )
+    stage_total = None
     if request.user.is_authenticated and stage:
-        latest = {
-            s.problem_id: s
-            for s in Submission.objects.filter(user=request.user, problem__stage=stage, is_latest=True)
-        }
+        subs_qs = Submission.objects.filter(
+            user=request.user, problem__stage=stage, is_latest=True
+        )
+        if show_results:
+            subs_qs = subs_qs.select_related("grade")
+        latest = {s.problem_id: s for s in subs_qs}
+
+        scores_by_problem = {}
+        total_pairs = []
+        if show_results:
+            scores_by_problem = {
+                sc.problem_id: sc
+                for sc in Score.objects.filter(
+                    registration__user=request.user,
+                    problem__stage=stage,
+                    is_skipped=False,
+                )
+            }
+
         for problem in problems:
-            problem.my_submission = latest.get(problem.pk)
+            sub = latest.get(problem.pk)
+            problem.my_submission = sub
+            problem.my_score_display = None
+            problem.is_annulled = False
+            if show_results:
+                grade = getattr(sub, "grade", None) if sub else None
+                sc = scores_by_problem.get(problem.pk)
+                if grade and grade.status == Grade.Status.ANNULLED:
+                    problem.is_annulled = True
+                if grade and grade.is_dash:
+                    problem.my_score_display = format_cell_score(None, is_dash=True)
+                    total_pairs.append((problem, Decimal("0")))
+                elif grade and grade.score is not None:
+                    problem.my_score_display = format_cell_score(grade.score)
+                    total_pairs.append((problem, grade.score))
+                elif sc and sc.is_dash:
+                    problem.my_score_display = format_cell_score(None, is_dash=True)
+                    total_pairs.append((problem, Decimal("0")))
+                elif sc and sc.points is not None:
+                    problem.my_score_display = format_cell_score(sc.points)
+                    total_pairs.append((problem, sc.points))
+
+        if show_results:
+            stage_total = scoring_total(total_pairs)
 
     context["problems"] = problems
+    context["show_results"] = show_results
+    context["stage_total"] = stage_total
     context["practice"] = _practice_problem(season) if request.user.is_authenticated else None
     return render(request, "contest/problem_list.html", context)
 
@@ -381,11 +428,21 @@ def my_submissions(request):
                     f"В зачёт отбора идёт лучший результат: {best_val_str} б. ({best_items[0]['stage'].title})."
                 )
 
+    annulled_problem_ids = set(
+        Submission.objects.filter(
+            user=request.user,
+            is_latest=True,
+            problem__stage__results_published=True,
+            grade__status=Grade.Status.ANNULLED,
+        ).values_list("problem_id", flat=True)
+    )
+
     return render(request, "contest/my_submissions.html", {
         "submissions": subs,
         "scores": scores,
         "stage_results": stage_results,
         "qualifying_notes": qualifying_notes,
+        "annulled_problem_ids": annulled_problem_ids,
         "total": scoring_total((s.problem, s.points) for s in scores) if scores else 0,
     })
 

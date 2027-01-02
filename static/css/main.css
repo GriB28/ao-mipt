@@ -1493,7 +1493,8 @@ pre { overflow-x: auto; }
   font-variant-numeric: tabular-nums;
 }
 
-.stage-result-table .table-total th {
+.stage-result-table .table-total th,
+.table-fit .table-total th {
   font-weight: var(--weight-bold);
   color: var(--text-primary);
   border-top: 1px solid var(--border-default);
@@ -1614,7 +1615,10 @@ pre { overflow-x: auto; }
   text-align: center;
   white-space: normal;
 }
-.online-grading-table td.cell-online-task.cell-annulled {
+.online-grading-table td.cell-online-task.cell-annulled,
+tr.row-annulled,
+tr.row-annulled:hover,
+.table-stack tbody tr.row-annulled:hover {
   background: var(--color-danger-100);
 }
 .online-grading-table td.cell-participant,
