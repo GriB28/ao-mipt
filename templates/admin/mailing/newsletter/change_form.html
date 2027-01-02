@@ -13,32 +13,113 @@
   {{ block.super }}
   <script>
   (function() {
+    var previewUrl = "{{ preview_recipients_url|default:''|escapejs }}";
+    var audienceSelect = document.getElementById('id_audience');
+    var seasonSelect = document.getElementById('id_season');
+    var venueSelect = document.getElementById('id_venue');
+    var offlineInput = document.getElementById('id_offline_min_score');
+    var onlineInput = document.getElementById('id_online_min_score');
+    var debounceTimer = null;
+
+    function rowOf(fieldName) {
+      return document.querySelector('.form-row.field-' + fieldName) || document.querySelector('.field-' + fieldName);
+    }
+
+    function previewContainer() {
+      var el = document.getElementById('newsletter-recipients-preview');
+      if (el) return el;
+      var row = rowOf('recipients_preview');
+      if (!row) return null;
+      var readonly = row.querySelector('.readonly');
+      if (readonly) {
+        readonly.innerHTML = '<span id="newsletter-recipients-preview"></span>';
+        return document.getElementById('newsletter-recipients-preview');
+      }
+      return null;
+    }
+
+    function refreshPreview() {
+      if (!previewUrl || !audienceSelect) return;
+      var box = previewContainer();
+      if (!box) return;
+
+      var params = new URLSearchParams();
+      params.set('audience', audienceSelect.value || '');
+      if (seasonSelect && seasonSelect.value) params.set('season', seasonSelect.value);
+      if (venueSelect && venueSelect.value) params.set('venue', venueSelect.value);
+      if (offlineInput && offlineInput.value.trim() !== '') params.set('offline_min_score', offlineInput.value.trim());
+      if (onlineInput && onlineInput.value.trim() !== '') params.set('online_min_score', onlineInput.value.trim());
+
+      box.textContent = 'Подсчёт…';
+      fetch(previewUrl + '?' + params.toString(), {
+        headers: { 'X-Requested-With': 'XMLHttpRequest' }
+      })
+      .then(function(res) {
+        return res.json().then(function(data) {
+          if (!res.ok) throw new Error(data.error || ('Ошибка ' + res.status));
+          return data;
+        });
+      })
+      .then(function(data) {
+        var html = '';
+        if (data.count > 0) {
+          html = '<strong>' + data.count + '</strong> ' + data.word;
+        } else {
+          html = '<strong style="color:#b3261e">0 получателей.</strong> ' + (data.hint || '');
+        }
+        if (data.offline_count !== undefined && data.online_count !== undefined && data.both_count !== undefined && data.count > 0) {
+          html += ' <span style="color:#5b6480">(очный: ' + data.offline_count +
+                  ', дистанционный: ' + data.online_count +
+                  ', оба — учтены один раз: ' + data.both_count + ')</span>';
+        }
+        box.innerHTML = html;
+      })
+      .catch(function(err) {
+        box.innerHTML = '<span style="color:#b3261e">' + err.message + '</span>';
+      });
+    }
+
+    function schedulePreview() {
+      if (debounceTimer) clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(refreshPreview, 250);
+    }
+
     function updateAudienceFields() {
-      var audienceSelect = document.getElementById('id_audience');
       if (!audienceSelect) return;
 
       var val = audienceSelect.value;
-      var venueRow = document.querySelector('.form-row.field-venue') || document.querySelector('.field-venue');
-      var seasonRow = document.querySelector('.form-row.field-season') || document.querySelector('.field-season');
+      var venueRow = rowOf('venue');
+      var seasonRow = rowOf('season');
+      var offlineRow = rowOf('offline_min_score');
+      var onlineRow = rowOf('online_min_score');
 
       var venueAudiences = ['venue', 'venue_organizers'];
-      var seasonAudiences = ['season', 'submitted', 'not_submitted', 'venue_booked', 'venue_not_booked'];
+      var seasonAudiences = ['season', 'submitted', 'not_submitted', 'venue_booked', 'venue_not_booked', 'qualifying_threshold'];
+      var isThreshold = val === 'qualifying_threshold';
 
-      var needsVenue = venueAudiences.indexOf(val) !== -1;
-      var needsSeason = seasonAudiences.indexOf(val) !== -1;
-
-      if (venueRow) {
-        venueRow.style.display = needsVenue ? '' : 'none';
-      }
-      if (seasonRow) {
-        seasonRow.style.display = needsSeason ? '' : 'none';
-      }
+      if (venueRow) venueRow.style.display = venueAudiences.indexOf(val) !== -1 ? '' : 'none';
+      if (seasonRow) seasonRow.style.display = seasonAudiences.indexOf(val) !== -1 ? '' : 'none';
+      if (offlineRow) offlineRow.style.display = isThreshold ? '' : 'none';
+      if (onlineRow) onlineRow.style.display = isThreshold ? '' : 'none';
     }
 
-    var audienceSelect = document.getElementById('id_audience');
     if (audienceSelect) {
-      audienceSelect.addEventListener('change', updateAudienceFields);
+      audienceSelect.addEventListener('change', function() {
+        updateAudienceFields();
+        refreshPreview();
+      });
     }
+    if (seasonSelect) seasonSelect.addEventListener('change', refreshPreview);
+    if (venueSelect) venueSelect.addEventListener('change', refreshPreview);
+    if (offlineInput) {
+      offlineInput.addEventListener('input', schedulePreview);
+      offlineInput.addEventListener('change', refreshPreview);
+    }
+    if (onlineInput) {
+      onlineInput.addEventListener('input', schedulePreview);
+      onlineInput.addEventListener('change', refreshPreview);
+    }
+
     updateAudienceFields();
   })();
   </script>

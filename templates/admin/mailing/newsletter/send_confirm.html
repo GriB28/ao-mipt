@@ -9,6 +9,20 @@
   <p><strong>Кому:</strong> {{ newsletter.get_audience_display }}
      {% if newsletter.season %}({{ newsletter.season }}){% endif %}
      {% if newsletter.venue %}({{ newsletter.venue }}){% endif %}</p>
+  {% if threshold_info %}
+    <p>
+      <strong>Пороги:</strong>
+      {% if threshold_info.offline_min is not None %}очный ≥ {{ threshold_info.offline_min }}{% endif %}
+      {% if threshold_info.offline_min is not None and threshold_info.online_min is not None %} · {% endif %}
+      {% if threshold_info.online_min is not None %}дистанционный ≥ {{ threshold_info.online_min }}{% endif %}
+      <br>
+      <span style="color:var(--body-quiet-color, #5b6480)">
+        очный: {{ threshold_info.offline_count }},
+        дистанционный: {{ threshold_info.online_count }},
+        оба (учтены один раз): {{ threshold_info.both_count }}
+      </span>
+    </p>
+  {% endif %}
 
   {% if count %}
     <p style="font-size:18px">
